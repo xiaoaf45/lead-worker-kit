@@ -1,0 +1,12 @@
+{
+  "name": "planning",
+  "version": "1.0.0",
+  "description": "通用产品策划与系统工程包：覆盖市场商业机会定义、用户行为与规格契约、软硬系统架构、BOM成本分析与验证穿透对账。",
+  "roles": [
+    "product-planner",
+    "product-spec-owner",
+    "systems-architect",
+    "hardware-cost-analyst",
+    "verification-lead"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "MatrixAuditBatchResult",
+  "type": "object",
+  "properties": {
+    "batchId": { "type": "string" },
+    "checkedItems": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "itemId": { "type": "string" },
+          "passed": { "type": "boolean" },
+          "missingAspects": { "type": "array", "items": { "type": "string" } },
+          "evidenceLocator": { "type": "string" }
+        },
+        "required": ["itemId", "passed", "missingAspects", "evidenceLocator"]
+      }
+    }
+  },
+  "required": ["batchId", "checkedItems"]
+}

@@ -1,0 +1,6 @@
+{
+  "name": "swe",
+  "version": "1.0.0",
+  "description": "软件研发领域包：覆盖系统架构设计、前后端模块并行实现（默认 Worktree 隔离）、自动化测试与代码安全盲审。",
+  "roles": ["system-architect", "software-builder", "qa-tester", "security-reviewer"]
+}

@@ -1,0 +1,6 @@
+{
+  "name": "core",
+  "version": "1.0.0",
+  "description": "通用四元角色底座（Lead 主控 / Builder 唯一写入 / Challenger 异构盲审 / Integrator 集成验收），任何工程与研究任务开箱即用。",
+  "roles": ["lead", "builder", "challenger", "integrator"]
+}

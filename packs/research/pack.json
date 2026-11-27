@@ -1,0 +1,6 @@
+{
+  "name": "research",
+  "version": "1.0.0",
+  "description": "深度调研取证包：面向多源资料并行采集、同源转载去重、时效口径核定与对抗式反驳核查。",
+  "roles": ["source-collector", "cross-verifier", "adversarial-fact-checker"]
+}
