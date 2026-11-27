@@ -22,7 +22,7 @@
 - [3. 总体架构与记忆闭环图解](#3-总体架构与记忆闭环图解)
 - [4. 端到端实战工作流（五步闭环）](#4-端到端实战工作流五步闭环)
 - [5. 多执行器与内环批处理工作流联动](#5-多执行器与内环批处理工作流联动)
-- [6. 内置四大领域包与角色矩阵](#6-内置四大领域包与角色矩阵)
+- [6. 内置五大领域包与 24 个生产级专家矩阵](#6-内置五大领域包与-24-个生产级专家矩阵)
 - [7. CLI 全命令速查表](#7-cli-全命令速查表)
 - [8. 仓库目录结构与开发自检](#8-仓库目录结构与开发自检)
 
@@ -38,7 +38,7 @@
 # 1. 在业务仓库根目录挂载 .lwk-kit 子模块（支持 HTTPS 或 SSH）
 git submodule add https://github.com/xiaoaf45/lead-worker-kit.git .lwk-kit
 
-# 2. 按项目类型选择领域包（core / swe / planning / research）一键初始化
+# 2. 按项目类型选择领域包（core / swe / planning / research / data-ai）一键初始化
 python -X utf8 .lwk-kit/bin/lwk.py bootstrap --packs core,swe --adapters t3,claude,codex
 ```
 
@@ -114,11 +114,12 @@ flowchart TB
         A_CLI["纯命令行 / CI 无头模式<br/>claude -p · codex exec · 自定义脚本"]
     end
 
-    subgraph L3["Layer 3 · 可插拔领域包（Domain Packs）"]
-        P_CORE["core（必选四元角色底座）"]
-        P_SWE["swe（软件研发 · Worktree）"]
-        P_PLAN["planning（产品策划与系统工程）"]
-        P_RES["research（多源取证与对抗核查）"]
+    subgraph L3["Layer 3 · 可插拔五大领域包（24 个生产级专家 SOP）"]
+        P_CORE["core（必选四元角色底座 · 4）"]
+        P_SWE["swe（全栈研发/调试/运维/安全 · 8）"]
+        P_PLAN["planning（产品/交互/软硬架构/成本/验证 · 6）"]
+        P_RES["research（取证/去重/综合/对抗核查 · 4）"]
+        P_AI["data-ai（盲测校准题本/工作流门禁 · 2）"]
     end
 
     subgraph L2["Layer 2 · 双层四维纯文本记忆引擎"]
@@ -208,14 +209,22 @@ python -X utf8 .lwk-kit/bin/lwk.py close-task --summary "鉴权模块实现与�
 
 ---
 
-## 6. 内置四大领域包与角色矩阵
+## 6. 内置五大领域包与 24 个生产级专家矩阵
 
-| 领域包 | 默认隔离模式 | 内置角色 | 典型适用项目 |
-|---|---|---|---|
-| **`core`**（必选底座） | `sandbox` / `shared` | `lead` · `builder` · `challenger` · `integrator` | 任何工程、脚本文档与通用协作 |
-| **`swe`**（软件研发） | `worktree` | `system-architect` · `software-builder` · `qa-tester` · `security-reviewer` | 前后端服务、SDK、CLI 工具、重构与安全审计 |
-| **`planning`**（产品与系统工程） | `sandbox` | `product-planner` · `product-spec-owner` · `systems-architect` · `hardware-cost-analyst` · `verification-lead` | PRD/BRD/架构基线编写、状态机设计、分配置 BOM 核算 |
-| **`research`**（深度调研取证） | `sandbox` | `source-collector` · `cross-verifier` · `adversarial-fact-checker` | 竞品分析、多库文献综述、财报法规核查与事实核验 |
+每个角色均采用统一的**五层生产级 SOP 解剖结构**（零空洞人设废话，融合开源最佳实践与高强度工程防呆红线）：
+1. **扩展 YAML Frontmatter**：声明 `meta_role`、`t3_role`（精准映射 T3 `implementation / design / research / test / review / general`）、`model_tier`（`deep / balanced / fast` 自动映射 `opus / sonnet / haiku`）及最小工具权限（审查/取证类物理禁用 `Edit/MultiEdit` 防止原地改稿）；
+2. **核心使命与不可妥协铁律（Critical Invariants）**：4～5 条 Fail-Closed 业务与工程硬边界（如未知不填零、硬限制前置一票否决、运行前预注册独立真值、无复现不改码）；
+3. **标准四步执行工序（Sequential SOP）**：规定必经阶段与阶段产物，杜绝跳步盲写；
+4. **反合理化与防偷懒拦截表（Anti-Rationalization）**：直接拦截模型高频偷懒借口并绑定强制阻断动作；
+5. **岗位专属交付契约（Deliverable Contract）**：规定业务正文必填结构，与外层 `receipt.json` 强校验回执正交互补。
+
+| 领域包 | 角色数 | 默认隔离 | 内置专家角色清单 | 典型适用项目 |
+|---|:---:|---|---|---|
+| **`core`**（必选底座） | 4 | `sandbox` / `shared` | `lead` · `builder` · `challenger` · `integrator` | 任何工程、脚本、文档治理与跨模型协作 |
+| **`swe`**（软件研发） | 8 | `worktree` | `system-architect` · `software-builder` · `frontend-ui-specialist` · `backend-api-specialist` · `debugger-investigator` · `devops-infra-engineer` · `qa-tester` · `security-reviewer` | 全栈应用、API 服务、疑难排障、CI/CD 与安全红审 |
+| **`planning`**（产品与系统工程） | 6 | `sandbox` | `product-planner` · `product-spec-owner` · `ux-interaction-designer` · `systems-architect` · `hardware-cost-analyst` · `verification-lead` | 产品取舍、PRD 规格契约、HMI 状态机、系统预算倒排、BOM 核算与 DVP&R 追溯 |
+| **`research`**（深度调研取证） | 4 | `sandbox` | `source-collector` · `cross-verifier` · `evidence-synthesizer` · `adversarial-fact-checker` | 多源资料采集、同源转载去重、全景综述与对抗事实核验 |
+| **`data-ai`**（评测与工作流） | 2 | `sandbox` / `worktree` | `eval-calibration-designer` · `workflow-prompt-engineer` | 黄金评测集/红审盲测题本构造、多 Agent 编排与门禁加固 |
 
 预置跨项目通用避坑种子（`GPIT-001` ～ `GPIT-008`）详见 [memory/GLOBAL_PITFALLS.md](memory/GLOBAL_PITFALLS.md)。
 
@@ -227,7 +236,8 @@ python -X utf8 .lwk-kit/bin/lwk.py close-task --summary "鉴权模块实现与�
 
 | 子命令 | 核心参数 | 说明 |
 |---|---|---|
-| `bootstrap` | `--target --packs --adapters --name` | 初始化或幂等刷新目标工作区的 `.lwk/`、角色投射与 `AGENTS.md` 托管段 |
+| `bootstrap` | `--target --packs --adapters --name` | 初始化或幂等刷新目标工作区的 `.lwk/`、角色最小权限投射与 `AGENTS.md` 托管段 |
+| `roles` | `[--pack --role --json]` | 查询母仓五大领域包 24 个专家角色的触发边界、工具策略与推荐模型档位 |
 | `tier` | `--files --sources --cross-module --requires-authority --new-arch` | 根据客观指标给出 Tier S / M / L 定级与推荐编排路径 |
 | `status` | `[--json]` | 查看当前在途任务、已派/已收工作包、待审 Inbox 数量与“三次命中转硬闸”提醒 |
 | `handoff` | `[--json]` | 刷新并打印精简在途断点交接单（`.lwk/HANDOFF.md`） |

@@ -28,7 +28,14 @@ from lwk.memory import (  # noqa: E402
     recall_memories,
     write_json,
 )
-from lwk.packer import accept_work_receipt, close_task, open_task, pack_work_order  # noqa: E402
+from lwk.packer import (  # noqa: E402
+    accept_work_receipt,
+    close_task,
+    list_kit_roles,
+    open_task,
+    pack_work_order,
+    parse_markdown_frontmatter,
+)
 from lwk.schema import classify_tier  # noqa: E402
 
 
@@ -426,6 +433,97 @@ class TestLWKSuite(unittest.TestCase):
             self.assertEqual(st_boot_data["cliInvoke"], "python -X utf8 .lwk-kit/bin/lwk.py")
             self.assertIn("product-spec-owner", st_boot_data["projectedRoles"])
             self.assertIn("source-collector", st_boot_data["projectedRoles"])
+
+    def test_05_specialist_catalog_anatomy_and_frontmatter_projection(self) -> None:
+        """验证五大领域包 24 个生产级专家角色结构完备性、最小权限隔离及多端无损投射。"""
+        roles = list_kit_roles(KIT_ROOT)
+        self.assertEqual(len(roles), 24)
+
+        by_pack = {}
+        for r in roles:
+            by_pack.setdefault(r["pack"], []).append(r["role"])
+            self.assertGreaterEqual(r["lines"], 35, f"角色文档过薄: {r['role']}")
+            self.assertTrue(r["tools"], f"角色漏配 tools: {r['role']}")
+            raw_text = (KIT_ROOT / r["pack"] if False else Path(r["sourceFile"])).read_text(encoding="utf-8")
+            for required_section in (
+                "核心使命与不可妥协铁律",
+                "标准四步执行工序",
+                "反合理化与防偷懒拦截表",
+                "岗位专属交付契约",
+            ):
+                self.assertIn(required_section, raw_text, f"{r['role']} 缺少章节 {required_section}")
+            if r["metaRole"] == "challenger":
+                self.assertIn(
+                    "Edit",
+                    r["disallowedTools"],
+                    f"红审角色 {r['role']} 必须物理禁用 Edit 原地修改权限",
+                )
+
+        self.assertEqual(
+            {k: len(v) for k, v in by_pack.items()},
+            {"core": 4, "swe": 8, "planning": 6, "research": 4, "data-ai": 2},
+        )
+
+        # 核对每个 pack.json 的 roles 列表与目录内 .md 文件严格一一对应
+        for pack_name, discovered_names in by_pack.items():
+            pack_cfg = json.loads((KIT_ROOT / "packs" / pack_name / "pack.json").read_text(encoding="utf-8"))
+            self.assertEqual(sorted(pack_cfg["roles"]), sorted(discovered_names))
+
+        # 验证全包投射到 .claude/agents/*.md 时保留 tools / disallowedTools / model 映射，且 T3 载荷精确映射 t3_role
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "full-packs-ws"
+            res = bootstrap_workspace(
+                ws,
+                packs=["core", "swe", "planning", "research", "data-ai"],
+                adapters=["t3", "claude", "codex"],
+                kit_root=KIT_ROOT,
+            )
+            self.assertEqual(len(res["projectedRoles"]), 24)
+
+            sec_agent_txt = (ws / ".claude" / "agents" / "security-reviewer.md").read_text(encoding="utf-8")
+            sec_meta, _ = parse_markdown_frontmatter(sec_agent_txt)
+            self.assertIn("Read", sec_meta.get("tools", ""))
+            self.assertIn("Edit", sec_meta.get("disallowedTools", ""))
+            self.assertEqual(sec_meta.get("model"), "opus")
+
+            collector_meta, _ = parse_markdown_frontmatter(
+                (ws / ".claude" / "agents" / "source-collector.md").read_text(encoding="utf-8")
+            )
+            self.assertEqual(collector_meta.get("model"), "haiku")
+
+            open_task(ws, task_id="T05", title="多角色映射核验", goal="验证 t3_role 与跨引擎工具边界注入", tier="M")
+
+            ux_order = pack_work_order(
+                ws,
+                package_id="ux-pkg",
+                role="ux-interaction-designer",
+                target_engine="claude",
+                goal="输出 HMI 状态机转换表与并发告警仲裁优先级",
+                kit_root=KIT_ROOT,
+            )
+            ux_payload = build_adapter_payload(ws, package_id="ux-pkg", adapter="t3")
+            self.assertEqual(ux_payload["arguments"]["role"], "design")
+            self.assertEqual(ux_payload["recommendedModelTier"], "balanced")
+
+            fact_order = pack_work_order(
+                ws,
+                package_id="fact-pkg",
+                role="adversarial-fact-checker",
+                meta_role="challenger",
+                target_engine="codex",
+                forbid_engine="claude",
+                goal="独立核查研究报告中的 2025 财报引用与同源转载计数",
+                kit_root=KIT_ROOT,
+            )
+            fact_prompt = (ws / fact_order["promptPath"]).read_text(encoding="utf-8")
+            self.assertIn("物理禁用工具类", fact_prompt)
+            self.assertIn("Edit", fact_prompt)
+            fact_payload = build_adapter_payload(ws, package_id="fact-pkg", adapter="t3")
+            self.assertEqual(fact_payload["arguments"]["role"], "review")
+            self.assertEqual(fact_payload["recommendedModelTier"], "deep")
+            self.assertIn("Edit", fact_payload["toolPolicy"]["disallowedTools"])
+
+            self.assertEqual(cli_main(["--json", "roles", "--pack", "data-ai"]), 0)
 
 
 if __name__ == "__main__":
