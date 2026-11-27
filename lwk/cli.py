@@ -25,7 +25,7 @@ from .memory import (
     reject_inbox_item,
     sync_all_views,
 )
-from .packer import accept_work_receipt, close_task, open_task, pack_work_order
+from .packer import accept_work_receipt, close_task, list_kit_roles, open_task, pack_work_order
 from .schema import WORK_RECEIPT_JSON_SCHEMA, classify_tier
 
 
@@ -58,9 +58,18 @@ def build_parser() -> argparse.ArgumentParser:
     # 1. bootstrap
     b = sub.add_parser("bootstrap", help="在目标工作区初始化或更新 .lwk/、角色与调度技能投射")
     b.add_argument("--target", help="目标工作区路径（不传则使用 --workspace 或当前目录）")
-    b.add_argument("--packs", default="core", help="逗号分隔的领域包，如 core,swe,planning,research")
+    b.add_argument(
+        "--packs",
+        default="core",
+        help="逗号分隔的领域包，如 core,swe,planning,research,data-ai",
+    )
     b.add_argument("--adapters", default="t3,claude,codex", help="逗号分隔的适配器，如 t3,claude,codex,antigravity,cli")
     b.add_argument("--name", help="项目显示名称")
+
+    # 1b. roles
+    rl = sub.add_parser("roles", help="列出母仓内置领域包的专家角色、权限边界与推荐模型档位")
+    rl.add_argument("--pack", help="按领域包过滤，如 swe / planning / research / data-ai")
+    rl.add_argument("--role", help="按单个角色名精确查询")
 
     # 2. tier
     t = sub.add_parser("tier", help="评估任务复杂度档位（Tier S / M / L）与推荐流程")
@@ -186,6 +195,25 @@ def main(argv: Optional[List[str]] = None) -> int:
                 kit_root=KIT_ROOT,
             )
             _emit(res, as_json=args.json)
+            return 0
+
+        if args.cmd == "roles":
+            roles = list_kit_roles(
+                kit_root=KIT_ROOT,
+                pack_filter=args.pack,
+                role_filter=args.role,
+            )
+            if args.json:
+                _emit({"count": len(roles), "roles": roles}, as_json=True)
+            else:
+                lines = [f"共找到 {len(roles)} 个专家角色："]
+                for r in roles:
+                    deny = f" | deny={','.join(r['disallowedTools'])}" if r["disallowedTools"] else ""
+                    lines.append(
+                        f"- [{r['pack']}] {r['role']} (meta={r['metaRole']}, t3={r['t3Role']}, "
+                        f"tier={r['modelTier']}, iso={r['defaultIsolation']}{deny}): {r['description']}"
+                    )
+                print("\n".join(lines))
             return 0
 
         if args.cmd == "tier":

@@ -27,14 +27,32 @@ from .schema import (
     ENGINES,
     ISOLATION_MODES,
     META_ROLES,
+    MODEL_TIERS,
+    PERMISSION_MODES,
+    T3_ROLES,
     TIERS,
     WORK_RECEIPT_JSON_SCHEMA,
     validate_work_receipt,
 )
 
+DEFAULT_T3_ROLE_BY_META: Dict[str, str] = {
+    "lead": "general",
+    "builder": "implementation",
+    "challenger": "review",
+    "integrator": "test",
+}
+
+
+def parse_frontmatter_list(raw: str) -> List[str]:
+    """解析 Frontmatter 内的逗号分隔或方括号列表字段。"""
+    cleaned = raw.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    return [item.strip().strip("'\"") for item in cleaned.split(",") if item.strip().strip("'\"")]
+
 
 def parse_markdown_frontmatter(text: str) -> Tuple[Dict[str, str], str]:
-    """解析角色 Markdown 的 YAML 风格简单 frontmatter 与正文。"""
+    """解析角色 Markdown 的 YAML 风格 frontmatter（支持行内键值与简单缩进列表）与正文。"""
     lines = text.splitlines()
     if len(lines) < 3 or lines[0].strip() != "---":
         return {}, text.strip()
@@ -46,12 +64,118 @@ def parse_markdown_frontmatter(text: str) -> Tuple[Dict[str, str], str]:
     if end_idx < 0:
         return {}, text.strip()
     meta: Dict[str, str] = {}
+    current_list_key: Optional[str] = None
+    list_buf: List[str] = []
+
+    def _flush_list() -> None:
+        nonlocal current_list_key, list_buf
+        if current_list_key is not None:
+            meta[current_list_key] = ", ".join(list_buf)
+            current_list_key = None
+            list_buf = []
+
     for line in lines[1:end_idx]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("- ") and current_list_key is not None:
+            list_buf.append(stripped[2:].strip().strip("'\""))
+            continue
         if ":" in line:
+            _flush_list()
             k, v = line.split(":", 1)
-            meta[k.strip()] = v.strip().strip("'\"")
+            key = k.strip()
+            val = v.strip().strip("'\"")
+            if not val:
+                current_list_key = key
+                list_buf = []
+            else:
+                meta[key] = val
+    _flush_list()
     body = "\n".join(lines[end_idx + 1 :]).strip()
     return meta, body
+
+
+def _extract_role_metadata(role: str, pack_name: str, role_file: Path, overlay_text: str = "") -> Dict[str, Any]:
+    meta, body = parse_markdown_frontmatter(role_file.read_text(encoding="utf-8"))
+    if not body:
+        raise ValueError(f"角色文件正文为空: {role_file}")
+    meta_role = meta.get("meta_role", "builder").strip().lower()
+    if meta_role not in META_ROLES:
+        raise ValueError(f"角色 {role} 的 meta_role 非法: {meta_role!r}（允许值: {META_ROLES}）")
+    default_iso = meta.get("default_isolation", "sandbox").strip().lower()
+    if default_iso not in ISOLATION_MODES:
+        raise ValueError(f"角色 {role} 的 default_isolation 非法: {default_iso!r}（允许值: {ISOLATION_MODES}）")
+    model_tier = meta.get("model_tier", "balanced").strip().lower()
+    if model_tier not in MODEL_TIERS:
+        raise ValueError(f"角色 {role} 的 model_tier 非法: {model_tier!r}（允许值: {MODEL_TIERS}）")
+    t3_role = meta.get("t3_role", DEFAULT_T3_ROLE_BY_META[meta_role]).strip().lower()
+    if t3_role not in T3_ROLES:
+        raise ValueError(f"角色 {role} 的 t3_role 非法: {t3_role!r}（允许值: {T3_ROLES}）")
+    perm_mode = meta.get("permission_mode", "").strip()
+    if perm_mode and perm_mode not in PERMISSION_MODES:
+        raise ValueError(f"角色 {role} 的 permission_mode 非法: {perm_mode!r}（允许值: {PERMISSION_MODES}）")
+
+    tools = parse_frontmatter_list(meta.get("tools", ""))
+    disallowed = parse_frontmatter_list(meta.get("disallowed_tools", "") or meta.get("disallowedTools", ""))
+
+    return {
+        "role": meta.get("name", role).strip() or role,
+        "pack": pack_name,
+        "metaRole": meta_role,
+        "t3Role": t3_role,
+        "modelTier": model_tier,
+        "permissionMode": perm_mode,
+        "tools": tools,
+        "disallowedTools": disallowed,
+        "defaultIsolation": default_iso,
+        "description": meta.get("description", role),
+        "body": body,
+        "overlay": overlay_text,
+        "sourceFile": norm_posix(role_file),
+    }
+
+
+def list_kit_roles(
+    kit_root: Path = KIT_ROOT,
+    pack_filter: Optional[str] = None,
+    role_filter: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """枚举母仓全部（或按领域包/角色名过滤的）专家角色元数据摘要。"""
+    packs_dir = kit_root / "packs"
+    if not packs_dir.is_dir():
+        return []
+    ordered_packs = ["core"] + sorted(
+        p.name for p in packs_dir.iterdir() if p.name != "core" and (p / "pack.json").is_file()
+    )
+    results: List[Dict[str, Any]] = []
+    for p_name in ordered_packs:
+        if pack_filter and p_name != pack_filter.strip():
+            continue
+        r_dir = packs_dir / p_name / "roles"
+        if not r_dir.is_dir():
+            continue
+        for rf in sorted(r_dir.glob("*.md")):
+            info = _extract_role_metadata(rf.stem, p_name, rf)
+            if role_filter and info["role"] != role_filter.strip():
+                continue
+            results.append(
+                {
+                    "role": info["role"],
+                    "pack": info["pack"],
+                    "metaRole": info["metaRole"],
+                    "t3Role": info["t3Role"],
+                    "modelTier": info["modelTier"],
+                    "defaultIsolation": info["defaultIsolation"],
+                    "tools": info["tools"],
+                    "disallowedTools": info["disallowedTools"],
+                    "permissionMode": info["permissionMode"],
+                    "description": info["description"],
+                    "lines": len(rf.read_text(encoding="utf-8").splitlines()),
+                    "sourceFile": info["sourceFile"],
+                }
+            )
+    return results
 
 
 def load_enabled_packs(workspace_root: Path) -> List[str]:
@@ -85,19 +209,7 @@ def resolve_role_definition(
         for pack_name in search_order:
             role_file = kit_root / "packs" / pack_name / "roles" / f"{role}.md"
             if role_file.is_file():
-                meta, body = parse_markdown_frontmatter(role_file.read_text(encoding="utf-8"))
-                if not body:
-                    raise ValueError(f"角色文件正文为空: {role_file}")
-                return {
-                    "role": role,
-                    "pack": pack_name,
-                    "metaRole": meta.get("meta_role", "builder"),
-                    "defaultIsolation": meta.get("default_isolation", "sandbox"),
-                    "description": meta.get("description", role),
-                    "body": body,
-                    "overlay": overlay_text,
-                    "sourceFile": norm_posix(role_file),
-                }
+                return _extract_role_metadata(role, pack_name, role_file, overlay_text=overlay_text)
         raise ValueError(
             f"在已启用领域包 {enabled_packs} 中未找到角色 {role!r}（可检查 .lwk/config.json 或使用临时角色）"
         )
@@ -108,6 +220,11 @@ def resolve_role_definition(
         "role": "inline-specialist",
         "pack": "inline",
         "metaRole": "builder",
+        "t3Role": "implementation",
+        "modelTier": "balanced",
+        "permissionMode": "",
+        "tools": [],
+        "disallowedTools": [],
         "defaultIsolation": "sandbox",
         "description": inline_duty.strip(),
         "body": f"职责：{inline_duty.strip()}\n边界：{inline_boundary.strip()}",
@@ -303,11 +420,19 @@ def pack_work_order(
     prompt_sections: List[str] = []
     if native_claude_agent:
         prompt_sections.append(
-            f"## 角色身份\n\n你以原生专业角色 `{role_info['role']}`（元角色：`{eff_meta_role}`）执行本工作包，系统提示已装载完整职责边界。"
+            f"## 角色身份\n\n你以原生专业角色 `{role_info['role']}`（元角色：`{eff_meta_role}` · 推荐模型档位：`{role_info['modelTier']}`）执行本工作包，系统提示已装载完整职责边界与工具权限约束。"
         )
     else:
+        tool_policy_lines: List[str] = []
+        if role_info["tools"]:
+            tool_policy_lines.append(f"- **授权使用工具类**：`{', '.join(role_info['tools'])}`")
+        if role_info["disallowedTools"]:
+            tool_policy_lines.append(
+                f"- **物理禁用工具类**：`{', '.join(role_info['disallowedTools'])}`（严禁对现有原件做原地编辑）"
+            )
+        policy_block = ("\n\n" + "\n".join(tool_policy_lines)) if tool_policy_lines else ""
         prompt_sections.append(
-            f"## 角色定义（`{role_info['role']}` · 元角色 `{eff_meta_role}`）\n\n{role_info['body']}"
+            f"## 角色定义（`{role_info['role']}` · 元角色 `{eff_meta_role}` · 推荐档位 `{role_info['modelTier']}`）{policy_block}\n\n{role_info['body']}"
         )
 
     if role_info["overlay"]:
@@ -380,6 +505,11 @@ def pack_work_order(
         "role": role_info["role"],
         "rolePack": role_info["pack"],
         "metaRole": eff_meta_role,
+        "t3Role": role_info["t3Role"],
+        "modelTier": role_info["modelTier"],
+        "permissionMode": role_info["permissionMode"],
+        "allowedTools": role_info["tools"],
+        "disallowedTools": role_info["disallowedTools"],
         "roleDelivery": "native_agent" if native_claude_agent else "inline_full",
         "targetEngine": eng,
         "forbidEngine": forbid_engine,

@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 # 套件母仓（或业务仓内 .lwk-kit 子模块/子树）根目录
 KIT_ROOT: Path = Path(__file__).resolve().parent.parent

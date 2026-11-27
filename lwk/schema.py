@@ -11,6 +11,14 @@ from . import norm_posix, sha256_file
 
 TIERS = ("S", "M", "L")
 META_ROLES = ("lead", "builder", "challenger", "integrator")
+T3_ROLES = ("implementation", "research", "review", "design", "test", "general")
+MODEL_TIERS = ("deep", "balanced", "fast")
+CLAUDE_MODEL_TIER_MAP = {
+    "deep": "opus",
+    "balanced": "sonnet",
+    "fast": "haiku",
+}
+PERMISSION_MODES = ("default", "acceptEdits", "plan")
 ISOLATION_MODES = ("sandbox", "worktree", "shared")
 PITFALL_STATUSES = ("active", "automated", "deprecated")
 DECISION_STATUSES = ("active", "superseded")

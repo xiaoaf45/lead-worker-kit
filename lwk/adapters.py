@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import KIT_ROOT, norm_posix, now_iso
+from . import KIT_ROOT, __version__, norm_posix, now_iso
 from .memory import (
     default_state,
     lwk_dir,
@@ -17,7 +17,8 @@ from .memory import (
     write_json,
     write_text_atomic,
 )
-from .packer import parse_markdown_frontmatter
+from .packer import _extract_role_metadata
+from .schema import CLAUDE_MODEL_TIER_MAP
 
 LWK_BEGIN = "<!-- LWK:BEGIN -->"
 LWK_END = "<!-- LWK:END -->"
@@ -135,7 +136,7 @@ def bootstrap_workspace(
     cfg = {
         "schemaVersion": 1,
         "projectName": p_name,
-        "kitVersion": "1.0.0",
+        "kitVersion": __version__,
         "packs": req_packs,
         "adapters": req_adapters,
         "updatedAt": now_iso(),
@@ -147,7 +148,7 @@ def bootstrap_workspace(
 
     cmd_prefix = _kit_invoke_prefix(ws, kit_root)
 
-    # 2. 按启用领域包投射 .claude/agents/<role>.md（后加载包覆盖先加载包同名角色）
+    # 2. 按启用领域包投射 .claude/agents/<role>.md（后加载包覆盖先加载包同名角色，完整映射工具权限与模型档位）
     projected_roles: List[str] = []
     if "claude" in req_adapters or "t3" in req_adapters:
         agents_dir = ws / ".claude" / "agents"
@@ -157,10 +158,24 @@ def bootstrap_workspace(
             if not r_dir.is_dir():
                 continue
             for rf in sorted(r_dir.glob("*.md")):
-                meta, body = parse_markdown_frontmatter(rf.read_text(encoding="utf-8"))
-                r_name = meta.get("name", rf.stem)
-                r_desc = meta.get("description", f"{r_name} ({pack_name})")
-                rendered = f"---\nname: {r_name}\ndescription: {r_desc}\n---\n\n{body}\n"
+                info = _extract_role_metadata(rf.stem, pack_name, rf)
+                r_name = info["role"]
+                fm_lines = [
+                    "---",
+                    f"name: {r_name}",
+                    f"description: {info['description']}",
+                ]
+                if info["tools"]:
+                    fm_lines.append(f"tools: {', '.join(info['tools'])}")
+                if info["disallowedTools"]:
+                    fm_lines.append(f"disallowedTools: {', '.join(info['disallowedTools'])}")
+                claude_model = CLAUDE_MODEL_TIER_MAP.get(info["modelTier"])
+                if claude_model:
+                    fm_lines.append(f"model: {claude_model}")
+                if info["permissionMode"]:
+                    fm_lines.append(f"permissionMode: {info['permissionMode']}")
+                fm_lines.append("---")
+                rendered = "\n".join(fm_lines) + f"\n\n{info['body']}\n"
                 write_text_atomic(agents_dir / f"{r_name}.md", rendered)
                 if r_name not in projected_roles:
                     projected_roles.append(r_name)
@@ -272,11 +287,17 @@ def build_adapter_payload(
             target["providerInstanceId"] = provider_instance_id or provider_map[eng]
         if model:
             target["model"] = model
+        eff_t3_role = order.get("t3Role") or role_map.get(order["metaRole"], "general")
         return {
             "tool": "mcp_t3-code_delegate_task",
+            "recommendedModelTier": order.get("modelTier", "balanced"),
+            "toolPolicy": {
+                "tools": order.get("allowedTools", []),
+                "disallowedTools": order.get("disallowedTools", []),
+            },
             "arguments": {
                 "title": f"[{order['taskId']}/{order['packageId']}] {order['role']}",
-                "role": role_map.get(order["metaRole"], "general"),
+                "role": eff_t3_role,
                 "mode": "async",
                 "isolation": "worktree" if order["isolation"] == "worktree" else "shared",
                 "target": target,
