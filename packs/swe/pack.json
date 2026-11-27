@@ -1,6 +1,15 @@
 {
   "name": "swe",
-  "version": "1.0.0",
-  "description": "软件研发领域包：覆盖系统架构设计、前后端模块并行实现（默认 Worktree 隔离）、自动化测试与代码安全盲审。",
-  "roles": ["system-architect", "software-builder", "qa-tester", "security-reviewer"]
+  "version": "1.1.0",
+  "description": "软件研发全栈专家包：覆盖系统架构 ADR、通用/前端/后端实现（默认 Worktree 隔离）、疑难缺陷根因调查、CI/CD 基础设施、自动化测试与代码安全红审。",
+  "roles": [
+    "system-architect",
+    "software-builder",
+    "frontend-ui-specialist",
+    "backend-api-specialist",
+    "debugger-investigator",
+    "devops-infra-engineer",
+    "qa-tester",
+    "security-reviewer"
+  ]
 }

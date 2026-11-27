@@ -1,0 +1,9 @@
+{
+  "name": "data-ai",
+  "version": "1.1.0",
+  "description": "评测基准与智能体工作流工程包：覆盖盲审隔离校准题本/黄金评测集设计（防漏检误报）以及多 Agent 上下文门禁与批处理工作流调优。",
+  "roles": [
+    "eval-calibration-designer",
+    "workflow-prompt-engineer"
+  ]
+}
