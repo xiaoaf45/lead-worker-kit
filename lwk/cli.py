@@ -17,6 +17,7 @@ from .memory import (
     get_automation_alerts,
     handoff_path,
     inbox_path,
+    load_config,
     load_state,
     mark_pitfall_status,
     promote_pitfall_to_global,
@@ -65,6 +66,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     b.add_argument("--adapters", default="t3,claude,codex", help="逗号分隔的适配器，如 t3,claude,codex,antigravity,cli")
     b.add_argument("--name", help="项目显示名称")
+    b.add_argument(
+        "--state-mode",
+        default="lwk",
+        choices=["lwk", "external"],
+        help="状态管理模式：lwk（默认）或 external（业务状态由外部真源维护，HANDOFF 不报空闲）",
+    )
+    b.add_argument("--state-anchor", default="", help="external 模式下的业务状态真源说明或路径")
 
     # 1b. roles
     rl = sub.add_parser("roles", help="列出母仓内置领域包的专家角色、权限边界与推荐模型档位")
@@ -193,6 +201,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 adapters=_csv_list(args.adapters),
                 project_name=args.name,
                 kit_root=KIT_ROOT,
+                state_mode=args.state_mode,
+                external_state_anchor=args.state_anchor,
             )
             _emit(res, as_json=args.json)
             return 0
@@ -235,6 +245,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if args.cmd == "status":
             st = load_state(ws)
+            cfg = load_config(ws)
             inbox = read_jsonl(inbox_path(ws))
             pending = [i for i in inbox if i.get("status") == "pending"]
             alerts = get_automation_alerts(ws, kit_root=KIT_ROOT)
@@ -251,6 +262,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "pendingInboxCount": len(pending),
                 "automationAlerts": alerts,
             }
+            if cfg.get("stateMode") == "external":
+                summary["stateMode"] = "external"
+                summary["externalStateAnchor"] = cfg.get("externalStateAnchor", "")
             _emit(summary, as_json=args.json)
             return 0
 

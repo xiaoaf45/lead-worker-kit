@@ -99,6 +99,10 @@ def state_path(workspace_root: Path) -> Path:
     return lwk_dir(workspace_root) / "state.json"
 
 
+def config_path(workspace_root: Path) -> Path:
+    return lwk_dir(workspace_root) / "config.json"
+
+
 def handoff_path(workspace_root: Path) -> Path:
     return lwk_dir(workspace_root) / "HANDOFF.md"
 
@@ -144,6 +148,12 @@ def load_state(workspace_root: Path) -> Dict[str, Any]:
 def save_state(workspace_root: Path, st: Dict[str, Any]) -> None:
     st["updatedAt"] = now_iso()
     write_json(state_path(workspace_root), st)
+
+
+def load_config(workspace_root: Path) -> Dict[str, Any]:
+    """读取 `.lwk/config.json` 配置（缺失或非字典时返回空字典）。"""
+    cfg = read_json(config_path(workspace_root))
+    return cfg if isinstance(cfg, dict) else {}
 
 
 # ───────────────────────── 无索引分词与多维加权扫描 ─────────────────────────
@@ -460,16 +470,32 @@ def render_handoff_md(
     decisions: List[Dict[str, Any]],
     pending_inbox_count: int,
     alerts: List[Dict[str, Any]],
+    config: Optional[Dict[str, Any]] = None,
 ) -> str:
     """生成控制在 100 行以内的在途断点交接单（供压缩上下文或换模型当 Lead 时秒级接班）。"""
     active = st.get("activeTask")
+    cfg = config or {}
     out: List[str] = [
         "# LWK 在途断点交接单（HANDOFF）",
         "",
         f"- **项目**：{st.get('projectName') or '-'}"
         f" ｜ **最近更新**：{st.get('updatedAt', '-')}",
     ]
-    if not active:
+    if not active and cfg.get("stateMode") == "external":
+        anchor = cfg.get("externalStateAnchor") or "见 AGENTS.md 约定"
+        out.extend(
+            [
+                "- **运行模式**：仅派单与记忆容器（stateMode=external）",
+                "- **状态说明**：本工作区由外部真源维护业务进度，此文件仅统计 LWK 派单容器指标，**不代表业务项目空闲**",
+                f"- **业务状态真源**：{anchor}",
+                f"- **待审候选池（Inbox）**：{pending_inbox_count} 条",
+                "",
+                "## 接班指引",
+                "",
+                "- 请先阅读上述业务状态真源与 AGENTS.md；不要以本文件判定业务空闲，也不要执行 `lwk open-task`。",
+            ]
+        )
+    elif not active:
         out.extend(
             [
                 "- **当前状态**：空闲（无在途任务）",
@@ -535,6 +561,7 @@ def sync_all_views(
 ) -> None:
     """刷新业务仓 `.lwk/` 下的全部可读 Markdown 视图；仅在显式要求时刷新母仓视图。"""
     st = load_state(workspace_root)
+    cfg = load_config(workspace_root)
     l_pits = read_jsonl(local_pitfalls_path(workspace_root))
     l_decs = read_jsonl(local_decisions_path(workspace_root))
     inbox = read_jsonl(inbox_path(workspace_root))
@@ -551,7 +578,7 @@ def sync_all_views(
     )
     write_text_atomic(
         handoff_path(workspace_root),
-        render_handoff_md(st, l_decs, pending_inbox, alerts),
+        render_handoff_md(st, l_decs, pending_inbox, alerts, config=cfg),
     )
 
     if update_kit_view:

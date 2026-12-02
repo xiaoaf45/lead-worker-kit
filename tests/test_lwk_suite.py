@@ -525,6 +525,98 @@ class TestLWKSuite(unittest.TestCase):
 
             self.assertEqual(cli_main(["--json", "roles", "--pack", "data-ai"]), 0)
 
+    def test_06_external_state_mode_handoff_and_bootstrap(self) -> None:
+        """验证 stateMode=external 保留自定义配置、消除 HANDOFF/CLAUDE/AGENTS 空闲误导，且 pack/accept 后不回退。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ext-state-ws"
+            ws.mkdir()
+            (ws / "input.md").write_text("frozen input\n", encoding="utf-8")
+            (ws / ".lwk").mkdir()
+            write_json(
+                ws / ".lwk" / "config.json",
+                {
+                    "schemaVersion": 1,
+                    "dispatchTargets": {"worker": {"providerInstanceId": "claudeAgent"}},
+                },
+            )
+            # 模拟历史默认 CLAUDE.md（含 .lwk/HANDOFF.md 引导）
+            (ws / "CLAUDE.md").write_text(
+                "# Claude Code 入口桥接\n\n请完整读取并遵守同目录 [AGENTS.md](AGENTS.md) 与 `.lwk/HANDOFF.md`。\n",
+                encoding="utf-8",
+            )
+
+            anchor = "项目/90_治理件/会话状态.yaml"
+            res = bootstrap_workspace(
+                ws,
+                packs=["core"],
+                adapters=["codex", "cli"],
+                kit_root=KIT_ROOT,
+                state_mode="external",
+                external_state_anchor=anchor,
+            )
+            self.assertEqual(res["stateMode"], "external")
+            self.assertEqual(res["externalStateAnchor"], anchor)
+
+            cfg = json.loads((ws / ".lwk" / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["stateMode"], "external")
+            self.assertEqual(cfg["externalStateAnchor"], anchor)
+            self.assertEqual(cfg["dispatchTargets"]["worker"]["providerInstanceId"], "claudeAgent")
+
+            claude_txt = (ws / "CLAUDE.md").read_text(encoding="utf-8")
+            self.assertNotIn("与 `.lwk/HANDOFF.md`", claude_txt)
+            self.assertIn("外部真源维护", claude_txt)
+
+            agents_txt = (ws / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("external", agents_txt)
+            self.assertIn(anchor, agents_txt)
+            self.assertNotIn("open-task", agents_txt)
+
+            handoff_txt = (ws / ".lwk" / "HANDOFF.md").read_text(encoding="utf-8")
+            self.assertNotIn("空闲（无在途任务）", handoff_txt)
+            self.assertNotIn("建立在途上下文", handoff_txt)
+            self.assertIn("不要执行 `lwk open-task`", handoff_txt)
+            self.assertIn("stateMode=external", handoff_txt)
+            self.assertIn(anchor, handoff_txt)
+
+            # 不跑 open-task 直接 pack + accept，HANDOFF.md 仍维持 external 模式文案
+            order = pack_work_order(
+                ws,
+                package_id="pkg-ext",
+                inline_duty="按项目规程执行",
+                inline_boundary="只写沙箱",
+                target_engine="cli",
+                goal="验证 external 模式 pack/accept 后 HANDOFF 不回退",
+                input_files=["input.md"],
+                kit_root=KIT_ROOT,
+            )
+            sb_dir = ws / order["sandboxDir"]
+            out_md = sb_dir / "out.md"
+            out_md.write_text("# 产出\n\n已完成。\n", encoding="utf-8")
+            receipt = {
+                "packageId": "pkg-ext",
+                "taskId": "adhoc",
+                "role": "inline-specialist",
+                "engine": "cli",
+                "executedModel": "cli",
+                "summary": "external 模式验证交付",
+                "writtenFiles": [{"path": f"{order['sandboxDir']}/out.md", "sha256": sha256_file(out_md)}],
+                "memoryChecks": [
+                    {"id": mid, "status": "applied", "evidenceOrReason": "已核对"}
+                    for mid in order["injectedMemoryIds"]
+                ],
+                "selectedVsAlternativesSeparated": True,
+                "pendingDecisions": [],
+                "notRunChecks": [],
+            }
+            write_json(sb_dir / "receipt.json", receipt)
+            acc = accept_work_receipt(ws, package_id="pkg-ext", kit_root=KIT_ROOT)
+            self.assertTrue(acc["accepted"])
+
+            handoff_after = (ws / ".lwk" / "HANDOFF.md").read_text(encoding="utf-8")
+            self.assertNotIn("空闲（无在途任务）", handoff_after)
+            self.assertIn("stateMode=external", handoff_after)
+            self.assertIn(anchor, handoff_after)
+
 
 if __name__ == "__main__":
     unittest.main()
