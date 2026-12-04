@@ -128,6 +128,7 @@ class WorkspaceTests(unittest.TestCase):
         cli_prefix = "python -X utf8 lwk_v2/bin/lwk.py"
         self.assertIn(f"{cli_prefix} memory recall --stage", agents, "托管段写明对齐时先召回")
         self.assertIn(f"{cli_prefix} memory add", agents, "托管段写明做出决定或踩坑当场写卡")
+        self.assertIn(f"{cli_prefix} memory review", agents, "托管段写明阶段停靠时整理")
 
         skill = (self.ws / SKILL_REL).read_text(encoding="utf-8")
         self.assertIn("## 2 Lead：派单", skill)

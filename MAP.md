@@ -11,7 +11,7 @@
 | [lwk/render.py](lwk/render.py) | 读取 `templates/` 并按工作区配置渲染受管内容 |
 | [lwk/install.py](lwk/install.py) | `init`（建工作区）、`sync`（刷新受管文件与技能链接）、`doctor`（自检） |
 | [lwk/files.py](lwk/files.py) | 写文件的统一做法：内容不变不写，先落临时文件再改名，改名遇占用退避重试 |
-| [lwk/memory.py](lwk/memory.py) | 项目记忆：卡片的读写、核对与召回（常驻协议、坑卡、决策；`recall` 先按阶段再按触发词） |
+| [lwk/memory.py](lwk/memory.py) | 项目记忆：卡片的读写、核对与召回（常驻协议、坑卡、决策；`recall` 先按阶段再按触发词）；整理——写之前查重、按天记录召回命中、`review` 清单、退役时写明由谁接管 |
 | [lwk/cli.py](lwk/cli.py) | 命令行解析与输出（含 `memory` 命令组） |
 | [templates/agents.md](templates/agents.md) | 工作区协作规范通用段（提交规范、任务管理、目录与数据规范、临时文件、项目派单约定占位） |
 | [templates/agents_lwk_section.md](templates/agents_lwk_section.md) | AGENTS.md 的 LWK 托管段：套件、就地修复套件的规程（四步）、技能、入库口径、提交前自检 |
@@ -21,5 +21,5 @@
 | [templates/skills/lwk-dispatch/SKILL.md](templates/skills/lwk-dispatch/SKILL.md) | 安装到工作区的派单与执行规程（技能模板）：铁律、Lead 派单、worker 执行与交件、记忆闭环 |
 | [memory/cards/](memory/cards/) | 跨项目通用坑卡 `GPIT-001…008`，由 v1 的 `global_pitfalls.jsonl` 迁来；召回时一并参与，工作区里只读 |
 | [packs/](packs/) · [workflows/](workflows/) | v1 的可选角色包与批处理模板（去留待定） |
-| [tests/test_install.py](tests/test_install.py) · [tests/test_setup.py](tests/test_setup.py) · [tests/test_memory.py](tests/test_memory.py) | init / sync / doctor 行为测试（24 项）；一键接入脚本行为测试（12 项）；项目记忆行为测试（23 项） |
+| [tests/test_install.py](tests/test_install.py) · [tests/test_setup.py](tests/test_setup.py) · [tests/test_memory.py](tests/test_memory.py) | init / sync / doctor 行为测试（24 项）；一键接入脚本行为测试（12 项）；项目记忆行为测试（35 项） |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更记录 |
