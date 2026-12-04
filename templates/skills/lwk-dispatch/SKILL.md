@@ -11,7 +11,7 @@ description: LWK 套件在工作区的使用规程，涵盖安装与同步、提
 
 - **克隆工作区后**：`git submodule update --init`，再运行 `${cli} sync`，恢复技能链接与受管文件。
 - **更新套件**：套件仓库有新提交后，`git submodule update --remote ${kit_dir}`，运行 `${cli} sync`，把子模块指针和受管文件一并提交。
-- **新建工作区**：`git init -b main` 后 `git submodule add -b ${kit_ref} <套件仓库地址> ${kit_dir}`，再运行 `${cli} init`；也可以直接 `${cli} init --target <目录> --kit-url <套件仓库地址>`。
+- **新建工作区或接入已有项目**：运行套件仓库的一键接入脚本，不用先 clone 套件。任何平台（含 Windows）：`git archive --remote=<套件仓库地址> ${kit_ref} docs/setup.py | tar -x -O | python3 - <目标目录>`；GitHub 不支持 `git archive --remote`，改用 `curl -fsSL <原始文件地址> | python3 - <目标目录>`。目标目录不存在则凭空新建伞仓库，已存在则只接入。也可以分步：`git init -b main` 后 `git submodule add -b ${kit_ref} <套件仓库地址> ${kit_dir}`，再运行 `${cli} init`。
 
 ## 2 提交前自检
 

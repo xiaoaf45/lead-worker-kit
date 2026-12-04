@@ -18,17 +18,16 @@ LWK 涉及两个各自独立的 git 仓库，互不包含：
 
 ## 快速开始
 
-```bash
-# 新建工作区：一条命令完成 git init、挂子模块、写配置与受管文件
-git clone -b v2 https://github.com/xiaoaf45/lead-worker-kit.git
-python -X utf8 lead-worker-kit/bin/lwk.py init --target <工作区目录> \
-  --kit-url https://github.com/xiaoaf45/lead-worker-kit.git
+`docs/setup.py` 是一键接入脚本：不用先 clone 套件仓库，直接从远端取来执行。它凭空新建伞仓库、把套件挂成子模块、初始化工作区并自检；目标目录已是项目仓库时则只接入，不自动提交。
 
-# 或者分步做
-mkdir <工作区目录> && cd <工作区目录>
-git init -b main
-git submodule add -b v2 https://github.com/xiaoaf45/lead-worker-kit.git lwk_v2
-python -X utf8 lwk_v2/bin/lwk.py init
+```bash
+# 一键接入：脚本从远端取
+#   Linux / macOS，托管端支持 git archive --remote（如 GitLab）：
+python3 <(git archive --remote=<套件仓库地址> v2 docs/setup.py | tar -x -O) ~/work/my-project
+#   任何平台，含 Windows 的 Git Bash（Windows 上进程替换 <(...) 对原生 Python 不可用，用这条）：
+git archive --remote=<套件仓库地址> v2 docs/setup.py | tar -x -O | python3 - ~/work/my-project
+#   GitHub 不支持 git archive --remote，改用原始文件地址：
+curl -fsSL https://raw.githubusercontent.com/xiaoaf45/lead-worker-kit/v2/docs/setup.py | python3 - ~/work/my-project
 
 # 克隆已有工作区后：恢复技能链接与受管文件
 git submodule update --init
@@ -37,6 +36,25 @@ python -X utf8 lwk_v2/bin/lwk.py sync
 # 更新套件：先移子模块指针，再刷新受管文件，然后一并提交
 git submodule update --remote lwk_v2
 python -X utf8 lwk_v2/bin/lwk.py sync
+```
+
+脚本的三种用法：
+
+| 场景 | 命令 |
+|---|---|
+| 凭空新建伞仓库 | `setup.py ~/work/my-project`（目标不存在或为空时，自动建初始化提交） |
+| 接入已有项目 | `setup.py ~/work/existing-project`（不自动提交，给出建议的 `git add`） |
+| 克隆已有伞仓库 | `setup.py ~/work/ws --workspace-repo <URL> [--workspace-branch <分支>]` |
+
+常用参数：`--kit-url <地址>`（套件在内部镜像时替换）、`--kit-ref <分支或标签>`（缺省 `v2`）、`--name`、`--profile`、`--no-commit`。注意 `git archive` 的分支只决定脚本版本，工作区跟踪的套件分支由 `--kit-ref` 决定。
+
+也可以不用脚本，手工做：
+
+```bash
+mkdir <工作区目录> && cd <工作区目录>
+git init -b main
+git submodule add -b v2 https://github.com/xiaoaf45/lead-worker-kit.git lwk_v2
+python -X utf8 lwk_v2/bin/lwk.py init
 ```
 
 命令前缀 `python -X utf8 lwk_v2/bin/lwk.py` 在工作区根目录运行；全部命令支持 `--json`。
@@ -50,7 +68,7 @@ python -X utf8 lwk_v2/bin/lwk.py sync
 
 `doctor` 核对四类事：
 
-1. 套件子模块已检出、工作区干净、没有被 `.gitignore` 忽略。
+1. 套件子模块已检出、已跟踪的文件没有被改动、没有被 `.gitignore` 忽略（多出的未跟踪文件只提醒）。
 2. `.claude/skills` 是指向 `.agents/skills` 的链接。
 3. 受管文件（AGENTS.md 的 LWK 托管段、CLAUDE.md、.gitignore 受管块、lwk-dispatch 技能）与套件一致。
 4. 没有“该忽略却被跟踪”的文件；必备文件已提交；任务档案已登记到 MAP.md。
@@ -81,7 +99,7 @@ python -X utf8 lwk_v2/bin/lwk.py sync
 | `tmp/` `**/harness/tmp/` | 临时文件 |
 | `__pycache__/` `*.pyc` `.zcode/workflow-runs/` `.zcode/workflow-drafts/` 等 | 缓存与宿主运行时 |
 
-**套件仓库，入库：** `bin/` `lwk/` `templates/` `memory/` `packs/` `workflows/` `tests/`，以及 `README.md` `MAP.md` `CHANGELOG.md` `VERSION` `AGENTS.md` `CLAUDE.md` `.gitignore` `.gitattributes`。
+**套件仓库，入库：** `bin/` `lwk/` `templates/` `docs/` `memory/` `packs/` `workflows/` `tests/`，以及 `README.md` `MAP.md` `CHANGELOG.md` `VERSION` `AGENTS.md` `CLAUDE.md` `.gitignore` `.gitattributes`。
 
 **套件仓库，忽略：** `.lwk/`（套件仓库里禁止出现运行态）、`tmp/` `tests/.work/`、`__pycache__/` `*.pyc` `.pytest_cache/`、`dist/` `build/`。
 
@@ -91,6 +109,7 @@ python -X utf8 lwk_v2/bin/lwk.py sync
 
 ```
 bin/lwk.py       命令入口
+docs/setup.py    一键接入脚本：从远端取来执行，建伞仓库、挂子模块、初始化并自检
 lwk/
   policy.py      入库与忽略口径（唯一真源）
   render.py      模板渲染
@@ -114,7 +133,7 @@ tests/           测试
 ## 开发
 
 ```bash
-python -X utf8 -m py_compile bin/lwk.py lwk/__init__.py lwk/policy.py lwk/render.py lwk/install.py lwk/cli.py tests/test_install.py
+python -X utf8 -m py_compile bin/lwk.py lwk/__init__.py lwk/policy.py lwk/render.py lwk/install.py lwk/cli.py docs/setup.py tests/test_install.py tests/test_setup.py
 python -X utf8 -m unittest discover -s tests -v
 ```
 
