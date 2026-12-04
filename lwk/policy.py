@@ -61,9 +61,10 @@ BASE_IGNORED: Tuple[Tuple[str, str], ...] = (
 # 下次提交会把整个文件的行尾改掉。
 GITATTRIBUTES_FRESH = "# 不做换行转换，保证文件字节与哈希在各平台一致。\n* -text\n"
 
-# LWK 完全生成、会被整体重写的文件。接入已有项目时只有它们不做换行转换。
+# LWK 生成并维护的文件。接入已有项目时只有它们不做换行转换。
 KIT_OWNED: Tuple[str, ...] = (
     ".lwk/config.json",
+    ".lwk/memory/**",
     ".agents/skills/lwk-dispatch/**",
 )
 

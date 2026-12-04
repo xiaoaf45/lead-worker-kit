@@ -9,7 +9,9 @@ from pathlib import Path
 from typing import Any, List, Optional
 
 from . import __version__, norm_posix, resolve_workspace_root
-from .install import doctor_workspace, init_workspace, sync_workspace
+from . import memory as mem
+from .install import doctor_workspace, init_workspace, load_config, sync_workspace
+from .memory import KINDS, STATUSES
 from .policy import DEFAULT_KIT_NAME, DEFAULT_KIT_REF, DEFAULT_PROFILE, PROFILES
 
 
@@ -31,7 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = argparse.ArgumentParser(
         prog="lwk",
-        description=f"Lead-Worker Kit v{__version__} — 工作区初始化、受管文件同步与入库口径自检",
+        description=f"Lead-Worker Kit v{__version__} — 工作区初始化、受管文件同步、入库口径自检与项目记忆",
         parents=[common],
     )
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -45,9 +47,164 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--kit-name", default=None, help=f"套件子模块目录名（默认 {DEFAULT_KIT_NAME}）")
 
     sub.add_parser("sync", help="按当前套件版本刷新受管文件与技能链接（幂等）", parents=[common])
-    sub.add_parser("doctor", help="自检：套件子模块、技能链接、受管文件与入库口径", parents=[common])
+    sub.add_parser("doctor", help="自检：套件子模块、技能链接、受管文件、入库口径与记忆卡", parents=[common])
     sub.add_parser("version", help="输出版本", parents=[common])
+
+    m = sub.add_parser("memory", help="项目记忆：常驻协议、坑卡、决策，一卡一文件", parents=[common])
+    msub = m.add_subparsers(dest="memory_cmd", required=True)
+
+    a = msub.add_parser("add", help="新增一张卡", parents=[common])
+    a.add_argument("--kind", required=True, choices=sorted(KINDS), help="卡片类型")
+    a.add_argument("--title", required=True, help="一句话标题")
+    a.add_argument("--stage", default="", help="适用阶段，逗号分隔；留空表示全部阶段")
+    a.add_argument("--keywords", default="", help="触发词，逗号分隔；召回时按它匹配")
+    a.add_argument("--source", default="", help="来源：任务档案、回执或对话")
+    a.add_argument("--supersedes", default="", help="被这张卡取代的卡片编号")
+    add_body = a.add_mutually_exclusive_group()
+    add_body.add_argument("--body", help="正文（Markdown）；不给则写入按类型的小节骨架")
+    add_body.add_argument("--body-file", help="从文件读正文（Markdown）")
+
+    li = msub.add_parser("list", help="列出卡片", parents=[common])
+    li.add_argument("--kind", choices=sorted(KINDS))
+    li.add_argument("--stage", help="只列适用这个阶段的")
+    li.add_argument("--status", choices=sorted(STATUSES))
+    li.add_argument("--origin", choices=("project", "global"), help="project：工作区的卡；global：套件自带的通用卡")
+    li.add_argument("--all", action="store_true", dest="all_cards", help="连已取代、已退役的一起列")
+
+    s = msub.add_parser("show", help="看一张卡的全文", parents=[common])
+    s.add_argument("card_id", help="卡片编号，如 PIT-001")
+
+    e = msub.add_parser("edit", help="改一张卡", parents=[common])
+    e.add_argument("card_id", help="卡片编号")
+    e.add_argument("--title", help="新标题")
+    e.add_argument("--stage", help="替换适用阶段；传空字符串表示全部阶段")
+    e.add_argument("--keywords", help="替换触发词；传空字符串表示清空")
+    e.add_argument("--status", choices=("active", "retired"))
+    e.add_argument("--source", help="来源")
+    edit_body = e.add_mutually_exclusive_group()
+    edit_body.add_argument("--body", help="新正文（Markdown）")
+    edit_body.add_argument("--body-file", help="从文件读新正文（Markdown）")
+
+    r = msub.add_parser("retire", help="退役一张卡", parents=[common])
+    r.add_argument("card_id", help="卡片编号")
+    r.add_argument("--note", default="", help="退役说明，记进正文")
+
+    c = msub.add_parser("recall", help="召回：先按阶段筛，再按触发词、标题、正文匹配", parents=[common])
+    c.add_argument("--stage", help="当前阶段")
+    c.add_argument("--query", nargs="*", default=[], help="关键词，空格分隔；不给则列出阶段内全部生效的卡")
+    c.add_argument("--origin", choices=("project", "global"))
+    c.add_argument("--limit", type=int, default=20)
     return p
+
+
+def _warn_broken(broken: list, as_json: bool) -> None:
+    """读不出的卡片不挡其余结果，但要让人看见；它们由 doctor 判失败。"""
+    if broken and not as_json:
+        for item in broken:
+            print(f"[LWK 提醒] 读不出的卡片，已跳过：{item}", file=sys.stderr)
+
+
+def _run_memory(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
+    cmd = args.memory_cmd
+    body = getattr(args, "body", None)
+    if body is None and getattr(args, "body_file", None):
+        body = Path(args.body_file).read_text(encoding="utf-8-sig")
+    origin = getattr(args, "origin", None)
+
+    if cmd == "add":
+        card = mem.add_card(
+            ws,
+            kind=args.kind,
+            title=args.title,
+            stages=mem.split_list(args.stage),
+            keywords=mem.split_list(args.keywords),
+            source=args.source,
+            supersedes=args.supersedes,
+            body=body,
+        )
+        if as_json:
+            _emit(dict(card.to_dict(), skeleton=body is None), True)
+        else:
+            print(f"已写入 {card.id}：{card.title}")
+            print(f"路径：{norm_posix(card.path.relative_to(ws))}")
+            if args.supersedes:
+                print(f"已取代 {args.supersedes}")
+            if body is None:
+                print(f"正文是按类型的小节骨架：用 lwk memory edit {card.id} --body-file <文件> 填写")
+        return 0
+
+    if cmd == "recall":
+        rows = mem.recall(ws, stage=args.stage, query=args.query, origin=origin, limit=args.limit)
+        _, broken = mem.load_cards(ws, strict=False, origin=origin)
+        if as_json:
+            out = {"workspace": norm_posix(ws), "stage": args.stage, "query": list(args.query), "cards": rows}
+            if broken:
+                out["problems"] = broken
+            _emit(out, True)
+        else:
+            _warn_broken(broken, as_json)
+            scope = "、".join(x for x in (f"阶段 {args.stage}" if args.stage else "", f"关键词 {' '.join(args.query)}" if args.query else "") if x)
+            print(f"召回 {len(rows)} 张" + (f"（{scope}）" if scope else ""))
+            for row in rows:
+                print(f"{row['id']}  {row['label']}{'（通用）' if row['origin'] == 'global' else ''}  {row['title']}")
+                if row["reasons"]:
+                    print(f"{'':>10}← {'；'.join(row['reasons'])}")
+        return 0
+
+    cards, broken = mem.load_cards(ws, strict=False, origin=origin)
+    card_id = getattr(args, "card_id", None)
+    card = mem.find(cards, card_id) if card_id else None
+
+    if cmd == "list":
+        shown = [
+            c
+            for c in cards
+            if (not args.kind or c.kind == args.kind)
+            and c.matches_stage(args.stage)
+            and (args.all_cards or c.status == (args.status or "active"))
+        ]
+        if as_json:
+            _emit({"cards": [c.to_dict() for c in shown], "problems": broken}, True)
+        else:
+            _warn_broken(broken, as_json)
+            counts = {k: sum(1 for c in shown if c.kind == k) for k in KINDS}
+            print(f"共 {len(shown)} 张：" + "、".join(f"{label} {counts[k]}" for k, label in KINDS.items() if counts[k]))
+            for c in shown:
+                stage = ", ".join(c.stages) or "全部阶段"
+                where = c.label + ("（通用）" if c.origin == "global" else "")
+                print(f"{c.id}  {where}  {STATUSES[c.status]}  {stage}  {c.title}")
+        return 0
+
+    if card is None:
+        hint = f"；有读不出的卡片：{'；'.join(broken)}" if broken else ""
+        raise mem.CardError(f"找不到卡片 {card_id}{hint}")
+
+    if cmd == "show":
+        if as_json:
+            _emit(card.to_dict(), True)
+        else:
+            print(card.path.read_text(encoding="utf-8-sig"))
+        return 0
+
+    if cmd == "edit":
+        changed = mem.update_card(
+            card,
+            title=args.title,
+            stages=args.stage,
+            keywords=args.keywords,
+            status=args.status,
+            source=args.source,
+            body=body,
+        )
+        _emit({"id": card.id, "changed": changed} if as_json else f"{'已更新' if changed else '没有改动'} {card.id}" + (f"：{'、'.join(changed)}" if changed else ""), as_json)
+        return 0
+
+    if cmd == "retire":
+        changed = mem.update_card(card, status="retired", note=args.note)
+        _emit({"id": card.id, "changed": changed} if as_json else f"已退役 {card.id}" + (f"：{args.note}" if args.note else ""), as_json)
+        return 0
+
+    return 0
 
 
 def _print_doctor(report: dict) -> None:
@@ -109,6 +266,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"工作区：{report['workspace']}\n")
                 _print_doctor(report)
             return 0 if report["ok"] else 1
+
+        if args.cmd == "memory":
+            load_config(ws)  # 只在 v2 工作区里读写记忆；其他版本的配置在动盘之前拒绝
+            return _run_memory(args, ws, as_json)
 
     except (OSError, ValueError, RuntimeError, KeyError) as exc:
         if as_json:

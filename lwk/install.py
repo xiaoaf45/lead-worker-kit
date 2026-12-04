@@ -5,8 +5,7 @@
   lwk-dispatch 技能、.claude/skills 链接与目录骨架；受管内容之外一律不碰。
 - doctor：核对套件子模块、技能链接、受管文件是否最新，以及有没有“该忽略却被跟踪”的文件。
 
-写入约定：内容不变不写；写时先落临时文件再改名，改名遇到占用则退避重试
-（Windows 上的杀毒或索引服务会短暂占用刚生成的文件，单次改名可能报“拒绝访问”）。
+写入约定见 lwk/files.py：内容不变不写；写时先落临时文件再改名，改名遇到占用则退避重试。
 """
 
 from __future__ import annotations
@@ -18,12 +17,13 @@ import shutil
 import stat
 import subprocess
 import sys
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import KIT_ROOT, norm_posix
+from .files import write_text
+from .memory import KINDS, Problem, load_cards, validate
 from .policy import (
     AGENTS_BEGIN,
     AGENTS_END,
@@ -44,38 +44,9 @@ from .policy import (
 from .render import SKILL, managed_blocks, render, workspace_context
 
 SKILL_PATH = ".agents/skills/lwk-dispatch/SKILL.md"
-REPLACE_ATTEMPTS = 10
 
 
-# ───────────────────────── 文件写入 ─────────────────────────
-
-
-def _replace(src: Path, dst: Path) -> None:
-    """改名；目标被短暂占用时退避重试。"""
-    for attempt in range(REPLACE_ATTEMPTS):
-        try:
-            os.replace(src, dst)
-            return
-        except PermissionError:
-            if attempt == REPLACE_ATTEMPTS - 1:
-                raise
-            time.sleep(0.05 * (attempt + 1))
-
-
-def write_text(path: Path, text: str) -> bool:
-    """内容不变则不写。返回是否写入。"""
-    data = text.encode("utf-8")
-    try:
-        if path.read_bytes() == data:
-            return False
-    except OSError:
-        pass
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".lwktmp")
-    with tmp.open("wb") as f:
-        f.write(data)
-    _replace(tmp, path)
-    return True
+# ───────────────────────── 受管段 ─────────────────────────
 
 
 def _check_markers(text: str, begin: str, end: str) -> bool:
@@ -539,6 +510,29 @@ def doctor_workspace(ws: Path) -> Dict[str, Any]:
             add("assets", "warn", f"尚未提交：{', '.join(untracked)}")
         else:
             add("assets", "ok", "必备文件均已入库")
+
+    # 记忆卡：读不出的文件与核对出的问题一起算。通用卡片属于套件仓库，不在这里核对。
+    cards, broken = load_cards(ws, strict=False, origin="project")
+    problems = [Problem("fail", "读不出的文件", p) for p in broken] + validate(cards)
+    fails = [p for p in problems if p.level == "fail"]
+    warns = [p for p in problems if p.level == "warn"]
+    active = [c for c in cards if c.status == "active"]
+    summary = "、".join(
+        f"{label} {n}" for n, label in ((sum(1 for c in active if c.kind == k), KINDS[k]) for k in KINDS) if n
+    )
+    if fails:
+        add("memory", "fail", f"{len(fails)} 处问题：{'；'.join(f'{p.card_id} {p.message}' for p in fails[:3])}")
+    elif warns:
+        add(
+            "memory",
+            "warn",
+            f"{len(cards)} 张卡片（{summary}）；{len(warns)} 处提醒："
+            f"{'；'.join(f'{p.card_id} {p.message}' for p in warns[:2])}",
+        )
+    elif cards:
+        add("memory", "ok", f"{len(cards)} 张卡片（{summary}）")
+    else:
+        add("memory", "ok", "还没有卡片：做出决定或踩坑时用 lwk memory add 写一张")
 
     if profile in PROFILES:
         # 被忽略的目录（如 tmp）不入库，清空或删除是正常操作，不当作缺失。
