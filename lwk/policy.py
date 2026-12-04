@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import fnmatch
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 AGENTS_BEGIN = "<!-- lwk:begin -->"
 AGENTS_END = "<!-- lwk:end -->"
@@ -18,6 +18,7 @@ CONFIG_SCHEMA = 2
 DEFAULT_KIT_REF = "v2"
 DEFAULT_KIT_NAME = "lwk_v2"
 DEFAULT_PROFILE = "generic"
+INSTALL_MODES = ("submodule", "global")  # 套件的安装方式：作为工作区的子模块，或全局安装的 lwk 命令
 
 # 工作区仓库必须入库的 LWK 相关文件（相对工作区根）。
 REQUIRED_ASSETS = (
@@ -134,3 +135,17 @@ def gitignore_managed_body() -> str:
     for pat, why in IGNORED:
         lines += [f"# {why}", pat]
     return "\n".join(lines)
+
+
+def install_mode(cfg: Dict[str, Any]) -> str:
+    """套件的安装方式，决定受管文件里写的命令。
+
+    配置写了 installMode 就用它（不认识的值按没写处理）。旧配置没有这一项：记了套件子模块的按子模块
+    方式算（命令是 python -X utf8 <套件目录>/bin/lwk.py），否则按全局安装算（命令是 lwk）。看配置而
+    不看目录：子模块还没检出时目录不存在，按目录判断会让命令在两种方式之间来回变。
+    """
+    mode = cfg.get("installMode")
+    if mode in INSTALL_MODES:
+        return mode
+    kit = cfg.get("kit")
+    return "submodule" if isinstance(kit, dict) and kit.get("submodule") else "global"

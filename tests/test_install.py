@@ -21,6 +21,7 @@ sys.path.insert(0, str(KIT_ROOT))
 import lwk.install as install  # noqa: E402
 from lwk import cli  # noqa: E402
 from lwk.install import doctor_workspace, init_workspace, sync_workspace  # noqa: E402
+from lwk.render import workspace_context  # noqa: E402
 from lwk.policy import (  # noqa: E402
     AGENTS_BEGIN,
     AGENTS_END,
@@ -559,6 +560,33 @@ class WorkspaceTests(unittest.TestCase):
             (self.ws / "CLAUDE.md").unlink()
             sync_workspace(self.ws)
             self.assertNotIn(b"\r\n", (self.ws / "CLAUDE.md").read_bytes(), "删掉后重建的文件用 LF")
+
+    def test_cli_follows_install_mode(self):
+        """受管文件里的命令跟着安装方式走：全局安装是 lwk；子模块方式保留 python -X utf8 …，并提示 macOS／Linux 上写作 python3。"""
+        agents = self.ws / "AGENTS.md"
+        self.assertIn("以 `python -X utf8 lwk_v2/bin/lwk.py` 调用（macOS／Linux 上命令里的 python 写作 python3）。", agents.read_text(encoding="utf-8"))
+
+        cfg_path = self.ws / ".lwk" / "config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["installMode"] = "global"
+        cfg_path.write_bytes(json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8"))
+        self.assertEqual(sync_workspace(self.ws).changed, ["AGENTS.md"])
+        text = agents.read_text(encoding="utf-8")
+        managed = text.split(AGENTS_BEGIN, 1)[1].split(AGENTS_END, 1)[0]
+        self.assertIn("套件**：全局安装的 `lwk` 命令，在工作区根目录以 `lwk` 调用。", managed)
+        self.assertNotIn("python -X utf8", managed, "全局安装时托管段里的命令是 lwk")
+        self.assertEqual(self.statuses()["agents"], "ok")
+        self.assertEqual(sync_workspace(self.ws).changed, [])
+
+        # 没写 installMode 的旧配置：记了套件子模块的按子模块方式算，否则按全局安装；不认识的值按没写处理
+        for cfg, expected in (
+            ({"kit": {"submodule": "kit"}}, "python -X utf8 kit/bin/lwk.py"),
+            ({}, "lwk"),
+            ({"installMode": "子模块", "kit": {"submodule": "lwk_v2"}}, "python -X utf8 lwk_v2/bin/lwk.py"),
+            ({"installMode": "global", "kit": {"submodule": "lwk_v2"}}, "lwk"),
+        ):
+            with self.subTest(cfg=cfg):
+                self.assertEqual(workspace_context(cfg)["cli"], expected)
 
 
 class PatternTests(unittest.TestCase):
