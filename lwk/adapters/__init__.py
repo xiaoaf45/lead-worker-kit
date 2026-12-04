@@ -16,6 +16,7 @@ from .base import (
     CanonicalHookDecision,
     CanonicalHookEvent,
     HarnessAdapter,
+    json_text,
     normalize_event,
     parse_stdin,
 )
