@@ -23,6 +23,7 @@ from lwk.install import doctor_workspace, init_workspace, sync_workspace  # noqa
 from lwk.policy import (  # noqa: E402
     AGENTS_BEGIN,
     AGENTS_END,
+    GITATTRIBUTES_FRESH,
     GITIGNORE_BEGIN,
     match_pattern,
 )
@@ -63,6 +64,12 @@ def is_reparse_point(path: Path) -> bool:
     return os.path.islink(path) or bool(getattr(os.lstat(path), "st_file_attributes", 0) & 0x400)
 
 
+def git_in(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *GIT_IDENTITY, *args], cwd=str(cwd), capture_output=True, text=True, encoding="utf-8"
+    ).stdout
+
+
 class WorkspaceTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="lwk_")
@@ -97,6 +104,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(cfg["workspace"], "演示")
         self.assertEqual(cfg["kit"], {"submodule": "lwk_v2", "ref": "v2"})
         self.assertIn("branch = v2", (self.ws / ".gitmodules").read_text(encoding="utf-8"))
+        self.assertEqual((self.ws / ".gitattributes").read_text(encoding="utf-8"), GITATTRIBUTES_FRESH, "凭空新建的仓库全仓库不做换行转换")
 
         agents = (self.ws / "AGENTS.md").read_text(encoding="utf-8")
         self.assertEqual(agents.count(AGENTS_BEGIN), 1)
@@ -338,6 +346,57 @@ class WorkspaceTests(unittest.TestCase):
         cfg = json.loads((ws2 / ".lwk" / "config.json").read_text(encoding="utf-8"))
         self.assertEqual(cfg["kit"]["submodule"], "kit")
         self.assertIn("python -X utf8 kit/bin/lwk.py", (ws2 / "AGENTS.md").read_text(encoding="utf-8"))
+
+    def _existing_project_with_crlf_file(self, name: str) -> Path:
+        """一个已提交过 CRLF 文件、开着 autocrlf 的项目（Windows 上的常见形态）。"""
+        old = self.base / name
+        (old / "src").mkdir(parents=True)
+        (old / "src" / "a.txt").write_bytes(b"1\r\n2\r\n")
+        git_in(old, "init", "-b", "main")
+        git_in(old, "config", "core.autocrlf", "true")
+        git_in(old, "add", "-A")
+        git_in(old, "commit", "-q", "-m", "init")
+        return old
+
+    def _touched_status(self, root: Path, rel: str) -> list:
+        """时间戳变化后 git 会重新比对内容；返回提到该文件的状态行。"""
+        st = os.stat(root / rel)
+        os.utime(root / rel, (st.st_atime + 5, st.st_mtime + 5))
+        return [line for line in git_in(root, "status", "--porcelain").splitlines() if rel in line]
+
+    def test_existing_project_gets_scoped_gitattributes(self):
+        """接入已有项目时不套用全仓库的换行规则，项目原有的 CRLF 文件不会显示为“已修改”。"""
+        old = self._existing_project_with_crlf_file("已有项目")
+        init_workspace(old, kit_url=str(self.kit))
+
+        ga = (old / ".gitattributes").read_text(encoding="utf-8")
+        self.assertNotIn("* -text", ga.splitlines(), "全仓库规则不能套到已有项目上")
+        self.assertIn("/.lwk/config.json -text", ga)
+        self.assertIn("/.agents/skills/lwk-dispatch/** -text", ga)
+        self.assertEqual(self._touched_status(old, "src/a.txt"), [], "原有的 CRLF 文件不应显示为已修改")
+
+    def test_user_gitattributes_is_untouched(self):
+        old = self._existing_project_with_crlf_file("自带规则的项目")
+        (old / ".gitattributes").write_bytes(b"*.bin binary\n")
+        init_workspace(old, kit_url=str(self.kit))
+
+        self.assertEqual((old / ".gitattributes").read_bytes(), b"*.bin binary\n", "项目自己的换行规则原样保留")
+
+    def test_scoped_rules_keep_generated_files_byte_stable(self):
+        """接入已有项目后，LWK 生成的文件检出时仍不做换行转换，项目自己的文件照旧跟随仓库设置。"""
+        old = self._existing_project_with_crlf_file("接入后克隆")
+        init_workspace(old, kit_url=str(self.kit))
+        (old / "notes.txt").write_bytes(b"a\nb\n")  # 项目自己的文件
+        git_in(old, "add", "-A")
+        git_in(old, "commit", "-q", "-m", "接入")
+
+        clone = self.base / "克隆"
+        git_in(self.base, "-c", "core.autocrlf=true", "clone", "-q", str(old), str(clone))
+
+        for rel in (SKILL_REL, ".lwk/config.json"):
+            self.assertEqual((clone / rel).read_bytes(), (old / rel).read_bytes(), f"{rel} 检出后字节应一致")
+        self.assertEqual((clone / "notes.txt").read_bytes(), b"a\r\nb\r\n", "对照：项目自己的文件仍按 autocrlf 转换")
+        self.assertEqual(sync_workspace(clone).changed, [], "检出后 sync 不应重写受管文件")
 
 
 class PatternTests(unittest.TestCase):

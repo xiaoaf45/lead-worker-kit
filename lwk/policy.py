@@ -54,6 +54,26 @@ BASE_IGNORED: Tuple[Tuple[str, str], ...] = (
     (".idea/", "编辑器设置"),
 )
 
+# 工作区 .gitattributes。换行转换会改变文件字节与哈希，LWK 生成的文件一律不做转换。
+# 凭空新建的仓库由 LWK 定规矩，全仓库不转换（GITATTRIBUTES_FRESH）。接入已有项目时只约束
+# LWK 生成的文件（gitattributes_scoped_text）：全仓库规则会改变项目原有文件的处理方式——
+# Windows 上 core.autocrlf=true 时，原有的 CRLF 文件在时间戳变化后显示为“已修改”，
+# 下次提交会把整个文件的行尾改掉。
+GITATTRIBUTES_FRESH = "# 不做换行转换，保证文件字节与哈希在各平台一致。\n* -text\n"
+
+# LWK 完全生成、会被整体重写的文件。接入已有项目时只有它们不做换行转换。
+KIT_OWNED: Tuple[str, ...] = (
+    ".lwk/config.json",
+    ".agents/skills/lwk-dispatch/**",
+)
+
+
+def gitattributes_scoped_text() -> str:
+    lines = ["# LWK 生成的文件不做换行转换，保证各平台字节与哈希一致；其余文件沿用仓库原有设置。"]
+    lines += [f"/{path} -text" for path in KIT_OWNED]
+    return "\n".join(lines) + "\n"
+
+
 # 目录骨架。dirs 为工作区根下建立的目录；keep 中的空目录用 .gitkeep 保留，使克隆后结构可见。
 PROFILES = {
     "generic": {

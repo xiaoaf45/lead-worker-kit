@@ -31,17 +31,18 @@ from .policy import (
     DEFAULT_KIT_NAME,
     DEFAULT_KIT_REF,
     DEFAULT_PROFILE,
+    GITATTRIBUTES_FRESH,
     GITIGNORE_BEGIN,
     GITIGNORE_END,
     PROFILES,
     REQUIRED_ASSETS,
     base_violation,
+    gitattributes_scoped_text,
     gitignore_base_text,
     runtime_violation,
 )
 from .render import SKILL, managed_blocks, render, workspace_context
 
-GITATTRIBUTES = "# 不做换行转换，保证文件字节与哈希在各平台一致。\n* -text\n"
 SKILL_PATH = ".agents/skills/lwk-dispatch/SKILL.md"
 REPLACE_ATTEMPTS = 10
 
@@ -234,6 +235,16 @@ def _write_config(ws: Path, *, name: str, profile: str, kit_name: str, kit_ref: 
 # ───────────────────────── init 与 sync ─────────────────────────
 
 
+def _gitattributes_text(ws: Path, kit_dir: str) -> str:
+    """工作区里只有 LWK 自己建的东西时，全仓库不做换行转换；否则只约束 LWK 生成的文件。
+
+    接入已有项目时不能套用全仓库规则，理由见 policy.GITATTRIBUTES_FRESH 的说明。
+    """
+    own = {".git", ".gitmodules", ".lwk", kit_dir}
+    fresh = all(p.name in own for p in ws.iterdir())
+    return GITATTRIBUTES_FRESH if fresh else gitattributes_scoped_text()
+
+
 @dataclass
 class SyncResult:
     changed: List[str] = field(default_factory=list)
@@ -257,13 +268,17 @@ def sync_workspace(ws: Path) -> SyncResult:
         if name not in changed:
             changed.append(name)
 
+    ga = ws / ".gitattributes"
+    # 先判断再建目录骨架：骨架目录也是 LWK 自己建的，出现在判断之后才不会被当成本就有的内容。
+    ga_text = None if ga.exists() else _gitattributes_text(ws, ctx["kit_dir"])
+
     for d in PROFILES[profile]["dirs"]:
         (ws / d).mkdir(parents=True, exist_ok=True)
     for d in PROFILES[profile]["keep"]:
         if not any((ws / d).iterdir()) and write_text(ws / d / ".gitkeep", ""):
             mark(f"{d}/.gitkeep")
 
-    if not (ws / ".gitattributes").exists() and write_text(ws / ".gitattributes", GITATTRIBUTES):
+    if ga_text is not None and write_text(ga, ga_text):
         mark(".gitattributes")
 
     agents = ws / "AGENTS.md"
