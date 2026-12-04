@@ -1,0 +1,107 @@
+"""Antigravity 的适配器。
+
+协议依据官方文档（https://antigravity.google/docs/hooks，2026-12-04 读取）：
+
+- 配置在 .agents/hooks.json：顶层是命名的 hook 组。PreToolUse、PostToolUse 用 matcher 加 hooks 数组；
+  SessionStart、Stop 等是事件键下的扁平列表。
+- stdin 是 camelCase：toolCall.{id, name, args}、cwd、workspacePaths；Stop 事件带 continuationActive。
+- 结果写在标准输出的 JSON 里，不靠退出码：PreToolUse 用 {"decision": "deny", "reason"}，
+  Stop 用 {"decision": "continue", "reason"}，SessionStart 用 injectSteps。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+from .base import (
+    AdapterCapabilities,
+    CanonicalHookDecision,
+    HarnessAdapter,
+    dumps_line,
+    json_text,
+    merged_json,
+    read_json_object,
+)
+
+HOOK_FILE = ".agents/hooks.json"
+GROUP = "lwk"  # LWK 在 hooks.json 里占的 hook 组；别的组是用户自己的
+TOOL_MATCHER = "write_file|edit_file|run_command"
+
+
+class AntigravityAdapter(HarnessAdapter):
+    capabilities = AdapterCapabilities(
+        name="antigravity",
+        display_name="Antigravity",
+        rule_file="AGENTS.md",
+        supports_hooks=True,
+        supports_subagent_isolation=True,
+        supports_readonly_subagent=True,
+        supports_workflow_fanout=True,
+    )
+    command_tools = ("run_command",)
+    command_field = "CommandLine"
+    path_fields = ("Path", "TargetFile")
+    workspace_keys = ("cwd", "workspacePaths")
+    continuing_flag = "continuationActive"
+
+    def detect(self, ws: Path) -> bool:
+        return (ws / HOOK_FILE).is_file() or (ws / ".gemini").is_dir()
+
+    def read_tool_call(self, data: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+        call = data.get("toolCall")
+        if not isinstance(call, dict):
+            return "", {}
+        args = call.get("args")
+        return str(call.get("name") or ""), (args if isinstance(args, dict) else {})
+
+    def hook_config_files(self, ws: Path, cli_cmd: str) -> Dict[str, str]:
+        hook = f"{cli_cmd} hook antigravity"
+
+        def merge(data: Dict[str, Any]) -> Dict[str, Any]:
+            data[GROUP] = {
+                "SessionStart": [{"type": "command", "command": f"{hook} SessionStart"}],
+                "PreToolUse": [
+                    {
+                        "matcher": TOOL_MATCHER,
+                        "hooks": [{"type": "command", "command": f"{hook} PreToolUse", "timeout": 10}],
+                    }
+                ],
+                "Stop": [{"type": "command", "command": f"{hook} Stop", "timeout": 10}],
+            }
+            return data
+
+        text, problem = merged_json(ws, HOOK_FILE, merge)
+        if text is None:
+            raise ValueError(problem)
+        return {HOOK_FILE: text}
+
+    def removed_hook_files(self, ws: Path) -> Dict[str, Optional[str]]:
+        data = read_json_object(ws / HOOK_FILE)
+        if data is None or GROUP not in data:
+            return {}
+        del data[GROUP]
+        return {HOOK_FILE: json_text(data) if data else None}
+
+    def translate_hook_out(self, event: str, decision: CanonicalHookDecision) -> Tuple[str, int]:
+        if event == "session-start" and decision.inject_text:
+            return dumps_line({"injectSteps": [{"systemMessage": {"systemMessage": decision.inject_text}}]}), 0
+        if decision.allow:
+            return "", 0
+        if event == "pre-stop":
+            # continue 让宿主接着做。宿主已经在因为 stop hook 续跑时内核不会再要求继续，避免死循环。
+            return dumps_line({"decision": "continue", "reason": decision.reason}), 0
+        return dumps_line({"decision": "deny", "reason": decision.reason}), 0
+
+    def dispatch_guide(self, ctx: Dict[str, str]) -> str:
+        return (
+            "### 在 Antigravity 里派单\n\n"
+            "- **派发**：用 `invoke_subagent` 起子代理。工作区取 `branch` 是独立的 git worktree，会改文件的"
+            " worker 用它；取 `share` 与其他子代理共用目录，只给写入范围互不重叠的包；`inherit` 沿用父工作区。\n"
+            "- **只读复核**：子代理定义里的 `tools` 只列读类工具（如 `read_file`），不列 `write_file`、"
+            "`edit_file`、`run_command`。\n"
+            "- **高扇出**：同构的小任务用 `/run-workflow`，由代理写脚本并行起子代理；多代理协同用 `/swarm`。\n"
+            "- **盲审**：子代理的 `model` 只能选档位，指定不了另一家的模型。要跨引擎盲审，由 Lead 在另一个"
+            "宿主里发起；单宿主环境用独立干净上下文加只读的 challenger。\n"
+            f"- **Hook**：启用后由 `{ctx['cli']} sync` 维护 `{HOOK_FILE}` 里的 `{GROUP}` 组，别的组不动。"
+        )
