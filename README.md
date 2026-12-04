@@ -79,6 +79,8 @@ Windows 上注意三点：命令名是 `python -X utf8`，没有 `python3`；进
 
 命令前缀 `python -X utf8 lwk_v2/bin/lwk.py`，在工作区根目录运行；macOS / Linux 把 `python` 写成 `python3`。全部命令支持 `--json`。
 
+受管文件里写的命令跟着安装方式走：套件作为子模块时是上面的 `python -X utf8 …`；`.lwk/config.json` 的 `installMode` 为 `global` 时是 `lwk`。旧配置没写 `installMode`：记了套件子模块的按子模块方式算，否则按全局安装算。
+
 | 命令 | 作用 |
 |---|---|
 | `init` | 初始化工作区：`git init`、挂套件子模块、写 `.lwk/config.json`，然后执行 `sync`。可重复运行 |
@@ -174,7 +176,7 @@ updated: 2026-12-04
 |---|---|
 | `memory add --kind pitfall --title "…" [--stage S3,S4] [--keywords a,b] [--supersedes 旧编号]` | 新增。写之前查重，疑似与已有的卡重复就不写入，确认是新卡加 `--force`。正文用 `--body` 或 `--body-file` 给；不给就写入按类型的小节骨架，`doctor` 会提醒没填 |
 | `memory list [--kind] [--stage] [--origin project] [--all]` | 列出。默认只列生效中的 |
-| `memory recall [--stage S3] [--query 词…]` | 召回。先按阶段筛，再按触发词、标题、正文匹配，每张卡说明为什么被召回。带关键词的召回会记录命中，`--no-record` 不记 |
+| `memory recall [--stage S3] [--query 词…] [--role builder] [--no-protocols]` | 召回。先按阶段与角色筛，再按触发词、标题、正文匹配，每张卡说明为什么被召回。带关键词时必带生效中的常驻协议并排在最前（`--no-protocols` 可关）。带关键词的召回会记录命中，`--no-record` 不记 |
 | `memory show PIT-001` | 看全文 |
 | `memory edit PIT-001 [--title] [--stage] [--keywords] [--body-file]` | 改 |
 | `memory retire PIT-001 [--note "…"] [--taken-over-by "doctor 的某条检查"]` | 退役。问题修进了工具，就用 `--taken-over-by` 写明由谁接管 |
@@ -265,7 +267,8 @@ tests/           测试
 - 套件在工作区里就地修复：Lead 发现套件问题，在该工作区的子模块里修、验证、提交；推送前经用户确认；再提交工作区的子模块指针。子模块里只放套件自己的改动。
 - 套件所在的工作区优先：命令以绝对路径从别处调用时，定位到套件所在的工作区，而不是当前目录所在的工作区。要指向别的工作区，显式传 `--workspace`。
 - 不改动其他版本的工作区：`.lwk/config.json` 的 `schemaVersion` 不是 2 时，`init` 与 `sync` 在动盘之前直接拒绝。
-- 写文件先落临时文件再改名，改名遇占用则退避重试；内容不变不写。
+- 写文件先落临时文件再改名，改名遇占用则退避重试；内容不变不写。临时文件名带进程号与随机后缀，多个 worker 并发写同一个文件互不干扰；写失败不留临时文件。
+- 写回已存在的受管文件时沿用它的换行风格：CRLF 文件不会因为一次 `sync` 整篇变成 LF。
 - 不改变项目原有的换行处理：全仓库不做换行转换只用于凭空新建的仓库；接入已有项目时只约束 LWK 生成的文件。
 - 技能只在 `.agents/skills` 维护。ZCode 直接读取该目录；`.claude/skills` 是给 Claude Code 用的链接。
 
