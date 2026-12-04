@@ -88,6 +88,8 @@ Windows 上注意三点：命令名是 `python -X utf8`，没有 `python3`；进
 | `doctor` | 自检。失败项让命令以非零退出，提醒项不影响 |
 | `version` | 输出版本 |
 | `memory` | 项目记忆：`add`、`list`、`show`、`edit`、`retire`、`recall`、`review`，见「记忆」 |
+| `adapter` | 宿主适配器：`list`、`show <名>`、`enable <名>`、`disable <名>`。启用／停用后运行 `sync` |
+| `hook` | 宿主 hook 入口：`hook <宿主> <事件> [--dry-run] [--input-file <文件>]`。非 LWK 工作区一律静默放行 |
 
 `doctor` 核对五类事：
 
