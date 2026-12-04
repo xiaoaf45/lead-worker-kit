@@ -132,6 +132,38 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["changed"], [])
 
+        # 人类可读输出也要走通：这条路径与 --json 不是同一段代码
+        code, out = run_cli("--workspace", str(self.ws), "sync")
+        self.assertEqual(code, 0)
+        self.assertIn("无改动", out)
+        self.assertIn("技能链接：kept", out)
+
+    def test_cli_init_outputs(self):
+        ws2 = self.base / "命令行工作区"
+        code, out = run_cli("init", "--target", str(ws2), "--name", "命令行", "--kit-url", str(self.kit))
+        self.assertEqual(code, 0, out)
+        self.assertIn("工作区：", out)
+        self.assertIn("技能链接：", out)
+        self.assertIn("git commit", out)
+        self.assertTrue((ws2 / "AGENTS.md").is_file())
+
+        code, out = run_cli("init", "--target", str(ws2), "--json")
+        self.assertEqual(code, 0, out)
+        data = json.loads(out)
+        self.assertFalse(data["configCreated"])
+        self.assertEqual(data["changed"], [])
+
+        code, out = run_cli("init", "--target", str(self.base / "缺套件"), "--json")
+        self.assertEqual(code, 1)
+        self.assertNotIn("${", out)
+
+        # 全局参数放在子命令后面也要能用
+        code, out = run_cli("doctor", "-w", str(ws2), "--json")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)["ok"], True)
+        code, out = run_cli("version", "--json")
+        self.assertIn("version", json.loads(out))
+
     def test_sync_preserves_user_content(self):
         agents = self.ws / "AGENTS.md"
         text = agents.read_text(encoding="utf-8")

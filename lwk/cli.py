@@ -23,15 +23,20 @@ def _emit(data: Any, as_json: bool = False) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    # --json 与 --workspace 既可放在子命令前，也可放在子命令后。default 用 SUPPRESS，
+    # 这样子命令里没写时不会覆盖外层的值。
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--workspace", "-w", default=argparse.SUPPRESS, help="工作区根目录（默认自动探测：当前目录向上，或套件所在工作区）")
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以 JSON 输出")
+
     p = argparse.ArgumentParser(
         prog="lwk",
         description=f"Lead-Worker Kit v{__version__} — 工作区初始化、受管文件同步与入库口径自检",
+        parents=[common],
     )
-    p.add_argument("--workspace", "-w", help="工作区根目录（默认自动探测：当前目录向上，或套件所在工作区）")
-    p.add_argument("--json", action="store_true", help="以 JSON 输出")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    i = sub.add_parser("init", help="初始化工作区：git init、挂套件子模块、写配置，然后同步受管文件")
+    i = sub.add_parser("init", help="初始化工作区：git init、挂套件子模块、写配置，然后同步受管文件", parents=[common])
     i.add_argument("--target", help="目标目录（默认当前目录）")
     i.add_argument("--name", help="工作区名称（默认目录名）")
     i.add_argument("--profile", default=DEFAULT_PROFILE, help=f"目录骨架，可选：{', '.join(PROFILES)}")
@@ -39,9 +44,9 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--kit-ref", default=DEFAULT_KIT_REF, help="套件分支或标签")
     i.add_argument("--kit-name", default=None, help=f"套件子模块目录名（默认 {DEFAULT_KIT_NAME}）")
 
-    sub.add_parser("sync", help="按当前套件版本刷新受管文件与技能链接（幂等）")
-    sub.add_parser("doctor", help="自检：套件子模块、技能链接、受管文件与入库口径")
-    sub.add_parser("version", help="输出版本")
+    sub.add_parser("sync", help="按当前套件版本刷新受管文件与技能链接（幂等）", parents=[common])
+    sub.add_parser("doctor", help="自检：套件子模块、技能链接、受管文件与入库口径", parents=[common])
+    sub.add_parser("version", help="输出版本", parents=[common])
     return p
 
 
@@ -58,9 +63,11 @@ def _print_doctor(report: dict) -> None:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    as_json = bool(getattr(args, "json", False))
+    workspace = getattr(args, "workspace", None)
     try:
         if args.cmd == "version":
-            _emit({"version": __version__}, args.json)
+            _emit({"version": __version__}, as_json)
             return 0
 
         if args.cmd == "init":
@@ -73,7 +80,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 kit_ref=args.kit_ref,
                 kit_name=args.kit_name,
             )
-            if args.json:
+            if as_json:
                 _emit(res, True)
             else:
                 print(f"工作区：{res['workspace']}")
@@ -82,20 +89,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print("\n下一步：git add -A && git commit（提交前可运行 lwk doctor）")
             return 0
 
-        ws = resolve_workspace_root(args.workspace)
+        ws = resolve_workspace_root(workspace)
         if args.cmd == "sync":
             res = sync_workspace(ws)
             out = {"workspace": norm_posix(ws), "changed": res.changed, "link": res.link}
-            if args.json:
+            if as_json:
                 _emit(out, True)
             else:
                 print("已同步：" + ("、".join(res.changed) if res.changed else "无改动"))
-                print(f"技能链接：{res['link']}")
+                print(f"技能链接：{res.link}")
             return 0
 
         if args.cmd == "doctor":
             report = doctor_workspace(ws)
-            if args.json:
+            if as_json:
                 _emit(report, True)
             else:
                 print(f"工作区：{report['workspace']}\n")
@@ -103,7 +110,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0 if report["ok"] else 1
 
     except (OSError, ValueError, RuntimeError, KeyError) as exc:
-        if args.json:
+        if as_json:
             print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         else:
             print(f"[LWK ERROR] {exc}", file=sys.stderr)
