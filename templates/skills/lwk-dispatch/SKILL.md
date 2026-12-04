@@ -23,7 +23,7 @@ description: LWK 套件在工作区的使用规程，涵盖安装与同步、提
 
 ## 3 发现套件问题
 
-规程见 `AGENTS.md` 的 LWK 托管段「发现套件问题就修，不要绕」：切到套件分支并取最新，在 `${kit_dir}/` 里修，提交并推送到套件远端，再回到工作区提交子模块指针。验证命令在 `${kit_dir}/` 目录下运行：`python -X utf8 -m py_compile <改动的文件>`、`python -X utf8 -m unittest discover -s tests`。
+规程见 `AGENTS.md` 的 LWK 托管段「发现套件问题就修，不要绕」：切到套件分支并取最新，在 `${kit_dir}/` 里修，在套件仓库提交（推送前先经用户确认），再回到工作区提交子模块指针。验证命令在 `${kit_dir}/` 目录下运行：`python -X utf8 -m py_compile <改动的文件>`、`python -X utf8 -m unittest discover -s tests`。
 
 ## 4 派单、收件与记忆闭环
 
