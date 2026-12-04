@@ -33,8 +33,9 @@ def resolve_hook_workspace(explicit: Optional[str], hint: Optional[str] = None) 
     """hook 事件发生在哪个工作区。
 
     显式指定优先；其次从宿主给的目录提示（cwd 或 workspacePaths[0]）向上找 `.lwk/config.json`——
-    找不到就返回 None：那个目录不是 LWK 工作区，事件与套件无关。没有提示时按默认规则定位
-    （套件所在的工作区优先）。给了提示就不回落到套件自己的工作区：提示指明的是操作发生的地方。
+    找不到就返回 None：那个目录不是 LWK 工作区，事件与套件无关。没有提示时按命令入口的默认规则定位
+    （见 resolve_workspace_root：直接运行 bin/lwk.py 时套件所在的工作区优先）。给了提示就不回落到
+    套件自己的工作区：提示指明的是操作发生的地方。
     """
     if explicit:
         return Path(explicit).resolve()

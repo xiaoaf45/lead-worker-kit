@@ -484,7 +484,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(st["map"], "ok")
 
     def test_kit_workspace_takes_priority_over_cwd(self):
-        """命令以绝对路径从别处调用时，定位到套件所在的工作区，而不是当前目录所在的工作区。
+        """直接运行套件检出里的 bin/lwk.py 时，套件所在的工作区优先于当前目录所在的工作区。
 
         套件自己可能就检出在某个工作区的子模块里（就地修复套件时就是这样跑测试的），
         所以两段都显式指定套件位置，结论不取决于测试从哪里运行。
@@ -506,9 +506,38 @@ class WorkspaceTests(unittest.TestCase):
                 patch.object(lwk, "KIT_ROOT", kit_in_ws),
                 patch.object(install, "KIT_ROOT", kit_in_ws),
                 patch.object(render_mod, "assets_root", lambda: real_assets),
+                patch.object(sys, "argv", [str(kit_in_ws / "bin" / "lwk.py"), "sync"]),  # 以绝对路径调用套件副本
             ):
                 self.assertEqual(lwk.resolve_workspace_root(), self.ws.resolve())
                 self.assertEqual(sync_workspace(lwk.resolve_workspace_root()).changed, [])
+        finally:
+            os.chdir(cwd)
+
+    def test_installed_command_prefers_cwd_workspace(self):
+        """安装出来的 lwk 命令（含 pip install -e 的可编辑安装）：当前目录所在的工作区优先，找不到再退回套件所在的工作区。
+
+        可编辑安装下套件代码仍在某个工作区的检出里；沿用“套件所在的工作区优先”，在别的 LWK 工作区里
+        不带 --workspace 的命令会改到套件所在的工作区去。
+        """
+        import lwk
+
+        other = self.base / "另一个工作区"
+        init_workspace(other, kit_url=str(self.kit))
+        kit_in_ws = self.ws / "lwk_v2"
+        installed = self.base / "venv" / "Scripts" / "lwk.exe"  # 安装出来的命令入口，不在套件检出里
+        cwd = os.getcwd()
+        try:
+            os.chdir(other)
+            with patch.object(lwk, "KIT_ROOT", kit_in_ws), patch.object(sys, "argv", [str(installed), "doctor"]):
+                self.assertEqual(lwk.resolve_workspace_root(), other.resolve(), "在别的工作区里敲 lwk，指向当前目录所在的工作区")
+            os.chdir(self.base)  # 不在任何工作区里：base 下只有 self.ws 与 other 是工作区
+            with patch.object(lwk, "KIT_ROOT", kit_in_ws), patch.object(sys, "argv", [str(installed), "doctor"]):
+                self.assertEqual(lwk.resolve_workspace_root(), self.ws.resolve(), "当前目录不在工作区里：退回套件所在的工作区")
+            with (
+                patch.object(lwk, "KIT_ROOT", self.base / "site-packages" / "lwk"),
+                patch.object(sys, "argv", [str(installed), "doctor"]),
+            ):
+                self.assertEqual(lwk.resolve_workspace_root(), self.base.resolve(), "非可编辑安装：两处都不是工作区，用当前目录")
         finally:
             os.chdir(cwd)
 

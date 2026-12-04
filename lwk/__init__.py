@@ -66,24 +66,40 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest().upper()
 
 
+def _invoked_as_kit_script() -> bool:
+    """是不是直接运行套件检出里的 bin/lwk.py（而不是安装出来的 lwk 命令，或在进程里调用）。"""
+    try:
+        script = Path(sys.argv[0]).resolve()
+    except (TypeError, ValueError, OSError, IndexError):
+        return False
+    return script == (KIT_ROOT / "bin" / "lwk.py").resolve()
+
+
 def resolve_workspace_root(explicit: Optional[str] = None) -> Path:
     """定位工作区根目录（含 .lwk/config.json 的目录）。
 
-    优先级：显式传入的路径；套件所在的工作区；当前目录向上查找；当前目录。
+    显式传入的路径最优先。之后看命令是怎么被调用的：
 
-    套件所在的工作区优先于当前目录：套件副本与它的工作区的配置、版本绑定在一起，
-    而命令常以绝对路径被调用，调用时的当前目录可能在完全无关的另一个工作区里。
+    - 直接运行套件检出里的 bin/lwk.py：套件所在的工作区优先于当前目录。套件副本与它的工作区的
+      配置、版本绑定在一起，而命令常以绝对路径被调用，调用时的当前目录可能在完全无关的另一个
+      工作区里。
+    - 安装出来的 lwk 命令：当前目录向上找到的工作区优先，找不到再退回套件所在的工作区。敲的是
+      全局命令，人在哪个工作区里，指向的就该是那个工作区。pip install -e 的可编辑安装下套件代码
+      仍在某个工作区的检出里，不按这个顺序，在别的 LWK 工作区里不带 --workspace 的命令会改到
+      套件所在的工作区去。
+
+    两处都找不到时用当前目录。
     """
     if explicit:
         return Path(explicit).resolve()
 
-    own = KIT_ROOT.parent
-    if (own / ".lwk" / "config.json").is_file():
-        return own.resolve()
-
     cwd = Path.cwd().resolve()
-    for candidate in (cwd, *cwd.parents):
-        if (candidate / ".lwk" / "config.json").is_file():
-            return candidate
+    from_cwd = next((c for c in (cwd, *cwd.parents) if (c / ".lwk" / "config.json").is_file()), None)
+    own = KIT_ROOT.parent
+    own_is_ws = (own / ".lwk" / "config.json").is_file()
+    if own_is_ws:
+        own = own.resolve()
 
-    return cwd
+    if _invoked_as_kit_script():
+        return own if own_is_ws else (from_cwd or cwd)
+    return from_cwd or (own if own_is_ws else cwd)
