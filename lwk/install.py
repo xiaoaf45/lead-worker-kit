@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import KIT_ROOT, norm_posix
-from .files import write_text
+from .files import write_text, write_text_keep_style
 from .memory import KINDS, Problem, load_cards, validate
 from .policy import (
     AGENTS_BEGIN,
@@ -261,24 +261,25 @@ def sync_workspace(ws: Path) -> SyncResult:
     if ga_text is not None and write_text(ga, ga_text):
         mark(".gitattributes")
 
+    # 三个文件可能带着用户自己的内容、在 Windows 上以 CRLF 保存：刷新受管内容时沿用原有的换行风格。
     agents = ws / "AGENTS.md"
     if not agents.exists() and write_text(agents, render("agents.md", **ctx)):
         mark("AGENTS.md")
     text = agents.read_text(encoding="utf-8")
     new = replace_block(text, AGENTS_BEGIN, AGENTS_END, blocks["agents_section"])
-    if new != text and write_text(agents, new):
+    if new != text and write_text_keep_style(agents, new):
         mark("AGENTS.md")
 
     claude = ws / "CLAUDE.md"
     text = claude.read_text(encoding="utf-8") if claude.exists() else ""
     new = replace_block(text, AGENTS_BEGIN, AGENTS_END, blocks["claude_md"])
-    if new != text and write_text(claude, new):
+    if new != text and write_text_keep_style(claude, new):
         mark("CLAUDE.md")
 
     gi = ws / ".gitignore"
     text = gi.read_text(encoding="utf-8") if gi.exists() else gitignore_base_text()
     new = replace_block(text, GITIGNORE_BEGIN, GITIGNORE_END, blocks["gitignore_block"])
-    if new != text and write_text(gi, new):
+    if new != text and write_text_keep_style(gi, new):
         mark(".gitignore")
 
     if not (ws / "MAP.md").exists() and write_text(ws / "MAP.md", render("map.md", **ctx)):

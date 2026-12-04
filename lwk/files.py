@@ -52,5 +52,19 @@ def write_bytes(path: Path, data: bytes) -> bool:
 
 
 def write_text(path: Path, text: str) -> bool:
-    """内容不变则不写（UTF-8）。返回是否写入。"""
+    """内容不变不写（UTF-8）。返回是否写入。"""
     return write_bytes(path, text.encode("utf-8"))
+
+
+def write_text_keep_style(path: Path, text: str) -> bool:
+    """内容不变不写（UTF-8）；写回时沿用文件原有的换行风格。返回是否写入。
+
+    读文本时换行被统一成 \\n，照此写回会把 CRLF 文件整篇改成 LF，改动里满屏都是行尾。文件里只要有
+    CRLF 就整篇按 CRLF 写回（混合换行的文件因此统一成 CRLF）；新建的文件用 LF。
+    """
+    try:
+        if b"\r\n" in path.read_bytes():
+            text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+    except OSError:
+        pass
+    return write_text(path, text)

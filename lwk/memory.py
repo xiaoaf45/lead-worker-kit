@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from . import KIT_ROOT, norm_posix
-from .files import write_bytes
+from .files import write_text_keep_style
 
 KINDS = {"protocol": "常驻协议", "pitfall": "坑卡", "decision": "决策"}
 PREFIX = {"protocol": "PRO", "pitfall": "PIT", "decision": "DEC"}
@@ -191,13 +191,7 @@ def read_card(path: Path, origin: str = "project") -> Card:
 
 def write_card(card: Card) -> bool:
     """写回卡片。沿用文件原有的换行风格，人用 CRLF 编辑过的卡不会被整篇改行尾。"""
-    newline = "\n"
-    try:
-        if b"\r\n" in card.path.read_bytes():
-            newline = "\r\n"
-    except OSError:
-        pass
-    return write_bytes(card.path, render_card(card).replace("\n", newline).encode("utf-8"))
+    return write_text_keep_style(card.path, render_card(card))
 
 
 # ───────────────────────── 读写一组卡 ─────────────────────────

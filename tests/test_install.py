@@ -529,6 +529,37 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual((clone / "notes.txt").read_bytes(), b"a\r\nb\r\n", "对照：项目自己的文件仍按 autocrlf 转换")
         self.assertEqual(sync_workspace(clone).changed, [], "检出后 sync 不应重写受管文件")
 
+    def test_sync_keeps_line_endings_of_existing_files(self):
+        """用 CRLF 保存的受管文件，sync 刷新受管内容时不把整篇的行尾改成 LF；新建的仍用 LF。"""
+        crlf_files = ("AGENTS.md", "CLAUDE.md", ".gitignore")
+        for rel in crlf_files:
+            path = self.ws / rel
+            path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+        agents = self.ws / "AGENTS.md"
+        agents.write_bytes(b"# My project\r\n\r\nKeep my rules.\r\n\r\n" + agents.read_bytes())
+        real_blocks = install.managed_blocks
+
+        def bumped(ctx):  # 受管内容变一次，sync 才会重写这三个文件
+            return {name: text + "\n（套件新版本多出的一行）" for name, text in real_blocks(ctx).items()}
+
+        with patch.object(install, "managed_blocks", bumped):
+            res = sync_workspace(self.ws)
+            self.assertEqual(sorted(res.changed), sorted([*crlf_files, SKILL_REL]))
+            for rel in crlf_files:
+                data = (self.ws / rel).read_bytes()
+                self.assertIn("（套件新版本多出的一行）".encode("utf-8"), data, f"{rel} 应被刷新")
+                self.assertNotIn(b"\n", data.replace(b"\r\n", b""), f"{rel} 的行尾应保持 CRLF")
+            self.assertTrue(agents.read_bytes().startswith(b"# My project\r\n\r\nKeep my rules.\r\n\r\n"), "受管段之外的内容原样保留")
+            self.assertNotIn(b"\r\n", (self.ws / SKILL_REL).read_bytes(), "技能文件由套件整体生成，仍用 LF")
+            self.assertEqual(sync_workspace(self.ws).changed, [], "再同步一次无改动")
+            st = self.statuses()
+            for name in ("agents", "claude_md", "gitignore", "skill"):
+                self.assertEqual(st[name], "ok", name)
+
+            (self.ws / "CLAUDE.md").unlink()
+            sync_workspace(self.ws)
+            self.assertNotIn(b"\r\n", (self.ws / "CLAUDE.md").read_bytes(), "删掉后重建的文件用 LF")
+
 
 class PatternTests(unittest.TestCase):
     def test_match_pattern(self):
