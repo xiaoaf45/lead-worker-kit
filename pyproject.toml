@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lead-worker-kit"
+version = "2.0.0a0"
+description = "Lead-Worker Kit（lwk）：领域无关、执行器无关的多 Agent 派单与记忆闭环套件"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+lwk = "lwk.cli:main"
+
+[tool.setuptools]
+packages = ["lwk", "lwk.adapters"]
+
+# 运行资产不打进 lwk 包（它们在仓库根，不在包内），而是安装到
+# <sys.prefix>/share/lead-worker-kit/；lwk.assets_root() 按这个位置回退解析。
+[tool.setuptools.data-files]
+"share/lead-worker-kit" = ["VERSION"]
+"share/lead-worker-kit/templates" = ["templates/*.md", "templates/*.json"]
+"share/lead-worker-kit/templates/skills/lwk-dispatch" = ["templates/skills/lwk-dispatch/*.md"]
+"share/lead-worker-kit/memory/cards" = ["memory/cards/*.md"]
+"share/lead-worker-kit/workflows" = ["workflows/*.py", "workflows/*.js", "workflows/README.md"]
+"share/lead-worker-kit/workflows/schemas" = ["workflows/schemas/*.json"]
+"share/lead-worker-kit/packs/core" = ["packs/core/pack.json"]
+"share/lead-worker-kit/packs/core/roles" = ["packs/core/roles/*.md"]

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -14,13 +15,28 @@ from typing import Optional
 # 套件仓库（或工作区内的子模块）根目录
 KIT_ROOT: Path = Path(__file__).resolve().parent.parent
 
+ASSETS_DIR = "share/lead-worker-kit"  # pipx／uv 全局安装时运行资产落在 sys.prefix 下的这个目录
+
+
+def assets_root() -> Path:
+    """运行资产（VERSION、templates、memory、workflows、packs）的根目录。
+
+    仓库检出与子模块方式下就是 KIT_ROOT；全局安装时套件代码在 site-packages 里，
+    资产由打包落在 `<sys.prefix>/share/lead-worker-kit`。
+    """
+    if (KIT_ROOT / "VERSION").is_file():
+        return KIT_ROOT
+    return Path(sys.prefix) / ASSETS_DIR
+
 
 def kit_version() -> str:
     """读取仓库根的 VERSION 文件；缺失时返回 unknown。"""
-    try:
-        return (KIT_ROOT / "VERSION").read_text(encoding="utf-8").strip() or "unknown"
-    except OSError:
-        return "unknown"
+    for root in (KIT_ROOT, Path(sys.prefix) / ASSETS_DIR):
+        try:
+            return (root / "VERSION").read_text(encoding="utf-8").strip() or "unknown"
+        except OSError:
+            continue
+    return "unknown"
 
 
 __version__ = kit_version()

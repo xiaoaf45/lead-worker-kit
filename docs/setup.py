@@ -213,12 +213,16 @@ def ensure_submodule(target: Path, url: str, ref: str, name: str) -> None:
 
 
 def lwk(target: Path, kit_name: str, *args: str, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
-    cli = target / kit_name / "bin" / "lwk.py"
-    if not cli.is_file():
-        error(f"找不到套件入口 {cli}，子模块可能没有完整检出。")
-        sys.exit(1)
+    """调用 lwk：优先用全局安装的 lwk 命令（global 模式下工作区里没有套件），否则用子模块里的入口。"""
     python = sys.executable or "python3"
-    return run([python, "-X", "utf8", str(cli), *args], cwd=target, check=check, capture=capture)
+    cli = target / kit_name / "bin" / "lwk.py"
+    if cli.is_file():
+        return run([python, "-X", "utf8", str(cli), *args], cwd=target, check=check, capture=capture)
+    global_lwk = shutil.which("lwk")
+    if global_lwk:
+        return run([global_lwk, *args], cwd=target, check=check, capture=capture)
+    error(f"找不到套件入口 {cli}，也没有全局安装的 lwk 命令。")
+    sys.exit(1)
 
 
 # ─── 步骤 4：初始化提交点（仅凭空新建） ──────────────────
@@ -238,15 +242,28 @@ def initial_commit(target: Path, kit_ref: str) -> None:
     step("初始化提交点已创建")
 
 
-def init_and_check(target: Path, kit_name: str, name: str | None, profile: str, show_check: bool) -> list[str]:
+def init_and_check(
+    target: Path,
+    kit_name: str,
+    name: str | None,
+    profile: str,
+    show_check: bool,
+    mode: str = "submodule",
+    harnesses: list[str] | None = None,
+    enable_hooks: bool = False,
+) -> list[str]:
     """运行 lwk init --json 与 doctor。返回本次新生成或改动的受管文件。
 
     show_check 为假时不回显自检输出：凭空新建紧接着会创建初始化提交，提交前自检里的“尚未提交”
     提醒是多余的；提交之后再自检一次，那才是最终状态。
     """
-    args = ["init", "--json", "--profile", profile]
+    args = ["init", "--json", "--profile", profile, "--mode", mode]
     if name:
         args += ["--name", name]
+    if harnesses:
+        args += ["--harness", ",".join(harnesses)]
+    if enable_hooks:
+        args += ["--enable-hooks"]
     res = lwk(target, kit_name, *args, capture=True)
     try:
         changed = json.loads(res.stdout).get("changed", [])
@@ -303,7 +320,10 @@ def main() -> int:
     parser.add_argument("--kit-ref", default=DEFAULT_KIT_REF, help=f"工作区跟踪的套件分支或标签（缺省 {DEFAULT_KIT_REF}）")
     parser.add_argument("--kit-name", default=DEFAULT_KIT_NAME, help=f"套件子模块目录名（缺省 {DEFAULT_KIT_NAME}）")
     parser.add_argument("--name", default=None, help="工作区名称（缺省目录名）")
-    parser.add_argument("--profile", default="generic", help="目录骨架（缺省 generic）")
+    parser.add_argument("--profile", default="generic", help="目录骨架（缺省 generic＝workspace；可选 minimal）")
+    parser.add_argument("--mode", default="submodule", choices=("submodule", "global"), help="安装方式：挂子模块（缺省）或用全局 lwk 命令（要求 lwk 已在 PATH）")
+    parser.add_argument("--harness", action="append", default=None, help="启用的宿主，可多次或逗号分隔（缺省 claude-code,generic）")
+    parser.add_argument("--enable-hooks", action="store_true", help="生成宿主 hook 配置（hooksEnabled=true）")
     parser.add_argument("--no-commit", action="store_true", help="凭空新建时不创建初始化提交点")
     parser.add_argument("--workspace-repo", default=None, help="克隆已存在的伞仓库 URL；指定后进入克隆模式")
     parser.add_argument("--workspace-branch", default=None, help="伞仓库分支（缺省用远端默认分支）")
@@ -342,9 +362,27 @@ def main() -> int:
             uncommitted = False
         else:
             fresh = ensure_repo(target)
-            ensure_submodule(target, args.kit_url, args.kit_ref, args.kit_name)
+            if args.mode == "submodule":
+                ensure_submodule(target, args.kit_url, args.kit_ref, args.kit_name)
+            else:
+                # global 模式不挂子模块：要求 lwk 命令已在 PATH（或子模块式套件已在本目录，便于就地初始化）
+                if not shutil.which("lwk") and not (target / args.kit_name / "bin" / "lwk.py").is_file():
+                    error("global 模式要求先全局安装 lwk 命令：pipx install lead-worker-kit（或 pip install --user lead-worker-kit）；"
+                          "或改用缺省的 submodule 模式")
+                    return 1
+                info("global 模式：不挂套件子模块，统一用全局 lwk 命令")
+            harness_list = [h for chunk in (args.harness or []) for h in chunk.split(",") if h.strip()] or None
             commit_now = fresh and not args.no_commit
-            changed = init_and_check(target, args.kit_name, args.name, args.profile, show_check=not commit_now)
+            changed = init_and_check(
+                target,
+                args.kit_name,
+                args.name,
+                args.profile,
+                show_check=not commit_now,
+                mode=args.mode,
+                harnesses=harness_list,
+                enable_hooks=args.enable_hooks,
+            )
             if commit_now:
                 initial_commit(target, args.kit_ref)
                 if lwk(target, args.kit_name, "doctor", check=False).returncode != 0:
@@ -370,7 +408,10 @@ def main() -> int:
     if clone_mode:
         info("  2. 开始工作；提交前运行 python -X utf8 lwk_v2/bin/lwk.py doctor")
     elif uncommitted:
-        paths = " ".join([".gitmodules", args.kit_name, ".lwk/config.json", *sorted(changed)])
+        if args.mode == "global":
+            paths = " ".join(sorted(set(changed)))
+        else:
+            paths = " ".join([".gitmodules", args.kit_name, ".lwk/config.json", *sorted(changed)])
         info("  2. LWK 生成的文件尚未提交（项目里若有其他未提交改动，不会被带上）：")
         info(f"     git add {paths}")
         info("     git commit -m \"chore: 接入 LWK 套件\"")

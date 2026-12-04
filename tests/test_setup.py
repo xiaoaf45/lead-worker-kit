@@ -108,6 +108,74 @@ class SetupTests(unittest.TestCase):
         self.assertNotEqual(git(target, "rev-parse", "--verify", "HEAD").returncode, 0)
         self.assertIn("A  lwk_v2", git(target, "status", "--short").stdout, "子模块指针已暂存，等待提交")
 
+    def fake_lwk_on_path(self, entry: Path):
+        """造一个 lwk 命令代理（.cmd 与 POSIX 脚本各一），指向给定的套件入口。
+
+        entry 必须是纯 ASCII 路径：cmd.exe 按 ANSI 码页解析 .cmd，UTF-8 的中文路径会变乱码。
+        """
+        bin_dir = self.base / "fake-bin"
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / "lwk.cmd").write_bytes(f'@echo off\r\n"{sys.executable}" -X utf8 "{entry}" %*\r\n'.encode("ascii"))
+        sh = bin_dir / "lwk"
+        sh.write_text(f'#!/bin/sh\nexec "{sys.executable}" -X utf8 "{entry}" "$@"\n', encoding="utf-8")
+        sh.chmod(0o755)
+        return bin_dir
+
+    def test_global_minimal_mode(self):
+        """global + minimal：不挂子模块、零目录侵入，setup.py 经全局 lwk 命令完成接入。"""
+        import json
+
+        ascii_kit = self.base / "kit-global"  # .cmd 里要写死入口路径，套件目录用 ASCII 名
+        make_kit_repo(ascii_kit)
+        target = self.base / "全局接入"
+        (target / "src").mkdir(parents=True)
+        (target / "src" / "a.txt").write_bytes(b"1\r\n2\r\n")
+        git(target, "init", "-b", "main")
+        git(target, "-c", "user.name=t", "-c", "user.email=t@e.invalid", "add", "-A")
+        git(target, "-c", "user.name=t", "-c", "user.email=t@e.invalid", "commit", "-q", "-m", "init")
+        (target / ".gitmodules").write_text(
+            '[submodule "vendor"]\n\tpath = vendor\n\turl = https://example.invalid/v.git\n', encoding="utf-8"
+        )
+
+        bin_dir = self.fake_lwk_on_path(ascii_kit / "bin" / "lwk.py")
+        env = {**self.env, "PATH": f"{bin_dir}{os.pathsep}{self.env.get('PATH', os.defpath)}"}
+        res = subprocess.run(
+            [sys.executable, "-X", "utf8", str(SETUP), str(target), "--mode", "global", "--profile", "minimal"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+        self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+
+        cfg = json.loads((target / ".lwk" / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["installMode"], "global")
+        self.assertNotIn("kit", cfg)
+        self.assertEqual(cfg["profile"], "minimal")
+        for d in ("doc", "harness", "task", "tmp", "lwk_v2", "vendor"):
+            self.assertFalse((target / d).exists(), f"global + minimal 不建 {d}")
+        self.assertFalse((target / "MAP.md").exists())
+        agents = (target / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("<!-- lwk:begin -->", agents)
+        self.assertIn("以 `lwk` 调用", agents)
+        self.assertNotIn("lwk_v2/bin/lwk.py", agents)
+        self.assertEqual(git(target, "status", "--porcelain").stdout.count("src/a.txt"), 0, "原有 CRLF 文件不受影响")
+
+        git(target, "-c", "user.name=t", "-c", "user.email=t@e.invalid", "add", "-A")
+        git(target, "-c", "user.name=t", "-c", "user.email=t@e.invalid", "commit", "-q", "-m", "接入")
+        doctor = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ascii_kit / "bin" / "lwk.py"), "--workspace", str(target), "doctor"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=self.env,
+        )
+        self.assertEqual(doctor.returncode, 0, doctor.stdout + doctor.stderr)
+        self.assertIn("全局模式", doctor.stdout)
+        self.assertIn("[OK  ] map：骨架不强制 MAP.md", doctor.stdout)
+
     def test_existing_project_is_not_committed(self):
         target = self.base / "已有项目"
         (target / "src").mkdir(parents=True)

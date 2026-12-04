@@ -19,7 +19,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from . import KIT_ROOT, norm_posix
+from . import assets_root, norm_posix
 from .files import write_text_keep_style
 
 KINDS = {"protocol": "常驻协议", "pitfall": "坑卡", "decision": "决策"}
@@ -202,7 +202,7 @@ def memory_dir(ws: Path) -> Path:
 
 
 def global_dir() -> Path:
-    return KIT_ROOT / "memory" / "cards"
+    return assets_root() / "memory" / "cards"
 
 
 def _load_from(directory: Path, origin: str, strict: bool, problems: List[str]) -> List[Card]:

@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import KIT_ROOT, norm_posix
+from . import KIT_ROOT, __version__, norm_posix
 from .adapters import get_adapter, list_adapters
 from .files import write_text, write_text_keep_style
 from .memory import KINDS, Problem, load_cards, validate
@@ -36,12 +36,15 @@ from .policy import (
     GITATTRIBUTES_FRESH,
     GITIGNORE_BEGIN,
     GITIGNORE_END,
-    PROFILES,
     base_violation,
     gitattributes_scoped_text,
     gitignore_base_text,
     harnesses,
     hooks_enabled,
+    install_mode,
+    profile_of,
+    profile_requires_map,
+    profile_spec,
     required_assets,
     runtime_violation,
 )
@@ -208,10 +211,21 @@ def load_config(ws: Path) -> Dict[str, Any]:
     return cfg
 
 
-def _write_config(ws: Path, *, name: str, profile: str, kit_name: str, kit_ref: str) -> Dict[str, Any]:
+def _write_config(ws: Path, *, name: str, profile: str, kit_name: str, kit_ref: str, mode: str = "submodule") -> Dict[str, Any]:
     path = config_path(ws)
     if not path.is_file():
-        write_text(path, render("config.json", name=name, profile=profile, kit_dir=kit_name, kit_ref=kit_ref))
+        if mode == "global":
+            # 全局安装没有子模块：配置里不写 kit，installMode 显式记 global。
+            cfg = {
+                "schemaVersion": CONFIG_SCHEMA,
+                "workspace": name,
+                "profile": profile,
+                "installMode": "global",
+                "stateAnchor": None,
+            }
+            write_text(path, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+        else:
+            write_text(path, render("config.json", name=name, profile=profile, kit_dir=kit_name, kit_ref=kit_ref))
     return load_config(ws)
 
 
@@ -249,9 +263,10 @@ def sync_workspace(ws: Path) -> SyncResult:
     """按当前套件版本刷新受管文件。幂等：再次运行不改任何内容。"""
     ws = Path(ws).resolve()
     cfg = load_config(ws)
-    profile = cfg.get("profile") or DEFAULT_PROFILE
-    if profile not in PROFILES:
-        raise ValueError(f"未知目录骨架 {profile!r}，可用：{', '.join(PROFILES)}")
+    profile = profile_of(cfg)
+    spec = profile_spec(cfg)
+    if not spec:
+        raise ValueError(f"未知目录骨架 {profile!r}，可用：generic（=workspace）、workspace、minimal")
 
     ctx = workspace_context(cfg)
     blocks = managed_blocks(ctx)
@@ -268,9 +283,9 @@ def sync_workspace(ws: Path) -> SyncResult:
     # 先判断再建目录骨架：骨架目录也是 LWK 自己建的，出现在判断之后才不会被当成本就有的内容。
     ga_text = None if ga.exists() else _gitattributes_text(ws, ctx["kit_dir"])
 
-    for d in PROFILES[profile]["dirs"]:
+    for d in spec["dirs"]:
         (ws / d).mkdir(parents=True, exist_ok=True)
-    for d in PROFILES[profile]["keep"]:
+    for d in spec["keep"]:
         if not any((ws / d).iterdir()) and write_text(ws / d / ".gitkeep", ""):
             mark(f"{d}/.gitkeep")
 
@@ -279,7 +294,7 @@ def sync_workspace(ws: Path) -> SyncResult:
 
     # 三个文件可能带着用户自己的内容、在 Windows 上以 CRLF 保存：刷新受管内容时沿用原有的换行风格。
     agents = ws / "AGENTS.md"
-    if not agents.exists() and write_text(agents, render("agents.md", **ctx)):
+    if not agents.exists() and write_text(agents, render(spec.get("agents_template", "agents.md"), **ctx)):
         mark("AGENTS.md")
     text = agents.read_text(encoding="utf-8")
     new = replace_block(text, AGENTS_BEGIN, AGENTS_END, blocks["agents_section"])
@@ -299,7 +314,7 @@ def sync_workspace(ws: Path) -> SyncResult:
     if new != text and write_text_keep_style(gi, new):
         mark(".gitignore")
 
-    if not (ws / "MAP.md").exists() and write_text(ws / "MAP.md", render("map.md", **ctx)):
+    if profile_requires_map(cfg) and not (ws / "MAP.md").exists() and write_text(ws / "MAP.md", render("map.md", **ctx)):
         mark("MAP.md")
 
     if write_text(ws / SKILL_PATH, blocks["skill"]):
@@ -334,22 +349,31 @@ def init_workspace(
     *,
     name: Optional[str] = None,
     profile: str = DEFAULT_PROFILE,
+    mode: str = "submodule",
     kit_url: Optional[str] = None,
     kit_ref: str = DEFAULT_KIT_REF,
     kit_name: Optional[str] = None,
+    harnesses_list: Optional[List[str]] = None,
+    enable_hooks: bool = False,
     use_git: bool = True,
 ) -> Dict[str, Any]:
-    """建工作区：git init、挂套件子模块（若缺）、写配置，然后 sync。可重复运行。"""
+    """建工作区：git init、挂套件子模块（submodule 方式）、写配置，然后 sync。可重复运行。
+
+    mode 为 global 时不挂子模块也不写 kit：命令用全局安装的 lwk。
+    """
     ws = Path(target).resolve()
+    if mode not in ("submodule", "global"):
+        raise ValueError(f"未知的安装方式 {mode!r}，可用：submodule、global")
     here = KIT_ROOT.resolve()
     # 套件本身就在目标工作区里（以子模块或克隆形态挂在根目录下）时，不再添加子模块。
     kit_inside = here.parent == ws
     kit_name = here.name if kit_inside else (kit_name or DEFAULT_KIT_NAME)
-    if not kit_inside and not kit_url and not (ws / kit_name / ".git").exists():
+    if mode == "submodule" and not kit_inside and not kit_url and not (ws / kit_name / ".git").exists():
         # 先检查再动手：可预期的错误不应留下半初始化的目录或仓库。
         raise ValueError(
             f"工作区里没有套件子模块 {kit_name}/。"
-            f"请先 git submodule add -b {kit_ref} <套件地址> {kit_name}，或传 --kit-url。"
+            f"请先 git submodule add -b {kit_ref} <套件地址> {kit_name}，或传 --kit-url；"
+            "套件以全局命令安装时传 --mode global"
         )
 
     name = (name or ws.name).strip()
@@ -359,11 +383,13 @@ def init_workspace(
     ws.mkdir(parents=True, exist_ok=True)
     if use_git and not (ws / ".git").exists():
         _git(ws, "init", "-b", "main")
-    if not kit_inside and not (ws / kit_name / ".git").exists():
+    if mode == "submodule" and not kit_inside and not (ws / kit_name / ".git").exists():
         _git(ws, "-c", "protocol.file.allow=always", "submodule", "add", "-b", kit_ref, kit_url, kit_name)
 
     config_created = not config_path(ws).exists()
-    _write_config(ws, name=name, profile=profile, kit_name=kit_name, kit_ref=kit_ref)
+    _write_config(ws, name=name, profile=profile, kit_name=kit_name, kit_ref=kit_ref, mode=mode)
+    if harnesses_list or enable_hooks:
+        update_config(ws, harness_list=harnesses_list or None, hooks_on=True if enable_hooks else None)
     result = sync_workspace(ws)
     return {
         "workspace": norm_posix(ws),
@@ -421,66 +447,71 @@ def doctor_workspace(ws: Path) -> Dict[str, Any]:
     except (OSError, ValueError) as exc:
         add("config", "fail", str(exc))
         return _report(ws, checks)
-    profile = cfg.get("profile") or DEFAULT_PROFILE
-    add("config", "ok", f"工作区 {cfg.get('workspace') or '-'}，目录骨架 {profile}")
+    profile = profile_of(cfg)
+    add("config", "ok", f"工作区 {cfg.get('workspace') or '-'}，目录骨架 {profile}，安装方式 {install_mode(cfg)}")
 
     kit = cfg.get("kit") or {}
     kit_dir = kit.get("submodule") or DEFAULT_KIT_NAME
     kit_ref = kit.get("ref") or DEFAULT_KIT_REF
-    kit_path = ws / kit_dir
-    if not (kit_path / ".git").exists():
-        add("kit", "fail", f"套件子模块 {kit_dir}/ 未检出：运行 git submodule update --init")
+
+    if install_mode(cfg) == "global":
+        # 全局安装：命令来自 PATH，工作区里没有子模块，kit 与 .gitmodules 的检查全部跳过。
+        add("kit", "ok", f"全局模式（版本 {__version__}）")
     else:
-        head = _git(kit_path, "rev-parse", "--short", "HEAD", check=False).strip()
-        modified = _git(kit_path, "status", "--porcelain", "--untracked-files=no", check=False).strip()
-        untracked = [
-            line[3:]
-            for line in _git(kit_path, "status", "--porcelain", check=False).splitlines()
-            if line.startswith("?? ")
-        ]
-        if modified:
-            # 套件可以就地修复，但修改必须走完：提交并推送，再提交工作区的子模块指针。
-            add("kit", "fail", f"{kit_dir}@{head} 有未提交的修改：在套件仓库提交并推送，或撤销后再提交工作区")
-        elif untracked:
-            # 多出的未跟踪文件：可能是有人往套件目录里写了东西，也可能只是没被忽略的缓存。
-            add("kit", "warn", f"{kit_dir}@{head}（跟踪 {kit_ref}）有未跟踪文件：{', '.join(untracked[:4])}")
+        kit_path = ws / kit_dir
+        if not (kit_path / ".git").exists():
+            add("kit", "fail", f"套件子模块 {kit_dir}/ 未检出：运行 git submodule update --init")
         else:
-            add("kit", "ok", f"{kit_dir}@{head}（跟踪 {kit_ref}）")
-
-        remote_state = _kit_remote_state(kit_path)
-        if remote_state is not None:
-            unpushed, behind = remote_state
-            if unpushed and behind:
-                add(
-                    "kit:remote",
-                    "warn",
-                    f"{kit_dir} 与远端分叉：本地有 {unpushed} 个提交未推送，分支落后上游 {behind} 个提交。"
-                    f"先 git -C {kit_dir} pull --rebase，再推送",
-                )
-            elif unpushed:
-                add(
-                    "kit:remote",
-                    "warn",
-                    f"{kit_dir} 有 {unpushed} 个提交未推送：经用户确认后执行 git -C {kit_dir} push origin {kit_ref}。"
-                    "工作区推送之前，套件的提交必须先在远端上",
-                )
-            elif behind:
-                add(
-                    "kit:remote",
-                    "warn",
-                    f"{kit_dir} 的分支落后上游 {behind} 个提交：git -C {kit_dir} pull --ff-only，在最新版本上改",
-                )
+            head = _git(kit_path, "rev-parse", "--short", "HEAD", check=False).strip()
+            modified = _git(kit_path, "status", "--porcelain", "--untracked-files=no", check=False).strip()
+            untracked = [
+                line[3:]
+                for line in _git(kit_path, "status", "--porcelain", check=False).splitlines()
+                if line.startswith("?? ")
+            ]
+            if modified:
+                # 套件可以就地修复，但修改必须走完：提交并推送，再提交工作区的子模块指针。
+                add("kit", "fail", f"{kit_dir}@{head} 有未提交的修改：在套件仓库提交并推送，或撤销后再提交工作区")
+            elif untracked:
+                # 多出的未跟踪文件：可能是有人往套件目录里写了东西，也可能只是没被忽略的缓存。
+                add("kit", "warn", f"{kit_dir}@{head}（跟踪 {kit_ref}）有未跟踪文件：{', '.join(untracked[:4])}")
             else:
-                add("kit:remote", "ok", "提交均已推送，分支不落后上游")
+                add("kit", "ok", f"{kit_dir}@{head}（跟踪 {kit_ref}）")
 
-    gm = read_gitmodules(ws).get(norm_posix(kit_dir))
-    if gm:
-        if _is_local_url(gm["url"]):
-            add("kit:url", "warn", "套件地址是本机路径，其他机器无法克隆；推送套件分支后用 git submodule set-url 换成远端地址")
-        if gm["branch"] and gm["branch"] != kit_ref:
-            add("kit:ref", "warn", f".gitmodules 跟踪 {gm['branch']}，配置为 {kit_ref}")
-        if is_repo and _git_ok(ws, "check-ignore", "--no-index", "-q", gm["path"]):
-            add("kit:ignored", "fail", f"套件子模块 {kit_dir}/ 被 .gitignore 忽略，提交后其他人拿不到套件")
+            remote_state = _kit_remote_state(kit_path)
+            if remote_state is not None:
+                unpushed, behind = remote_state
+                if unpushed and behind:
+                    add(
+                        "kit:remote",
+                        "warn",
+                        f"{kit_dir} 与远端分叉：本地有 {unpushed} 个提交未推送，分支落后上游 {behind} 个提交。"
+                        f"先 git -C {kit_dir} pull --rebase，再推送",
+                    )
+                elif unpushed:
+                    add(
+                        "kit:remote",
+                        "warn",
+                        f"{kit_dir} 有 {unpushed} 个提交未推送：经用户确认后执行 git -C {kit_dir} push origin {kit_ref}。"
+                        "工作区推送之前，套件的提交必须先在远端上",
+                    )
+                elif behind:
+                    add(
+                        "kit:remote",
+                        "warn",
+                        f"{kit_dir} 的分支落后上游 {behind} 个提交：git -C {kit_dir} pull --ff-only，在最新版本上改",
+                    )
+                else:
+                    add("kit:remote", "ok", "提交均已推送，分支不落后上游")
+
+        gm = read_gitmodules(ws).get(norm_posix(kit_dir))
+        if gm:
+            if _is_local_url(gm["url"]):
+                add("kit:url", "warn", "套件地址是本机路径，其他机器无法克隆；推送套件分支后用 git submodule set-url 换成远端地址")
+            if gm["branch"] and gm["branch"] != kit_ref:
+                add("kit:ref", "warn", f".gitmodules 跟踪 {gm['branch']}，配置为 {kit_ref}")
+            if is_repo and _git_ok(ws, "check-ignore", "--no-index", "-q", gm["path"]):
+                add("kit:ignored", "fail", f"套件子模块 {kit_dir}/ 被 .gitignore 忽略，提交后其他人拿不到套件")
 
     ctx = workspace_context(cfg)
     blocks = managed_blocks(ctx)
@@ -616,24 +647,30 @@ def doctor_workspace(ws: Path) -> Dict[str, Any]:
     else:
         add("memory", "ok", "还没有卡片：做出决定或踩坑时用 lwk memory add 写一张")
 
-    if profile in PROFILES:
+    spec = profile_spec(cfg)
+    if not spec:
+        add("skeleton", "warn", f"未知目录骨架 {profile!r}")
+    else:
         # 被忽略的目录（如 tmp）不入库，清空或删除是正常操作，不当作缺失。
         expected = [
             d
-            for d in PROFILES[profile]["dirs"]
+            for d in spec["dirs"]
             if not runtime_violation(d + "/") and not base_violation(d + "/")
         ]
         missing = [d for d in expected if not (ws / d).is_dir()]
         if missing:
             add("skeleton", "warn", f"缺少目录：{', '.join(missing)}（运行 lwk sync 重建）")
         else:
-            add("skeleton", "ok", f"目录骨架 {profile} 齐全")
+            add("skeleton", "ok", f"目录骨架 {profile} 齐全" + ("（零目录侵入）" if not spec["dirs"] else ""))
 
-    unregistered = map_unregistered(ws)
-    if unregistered:
-        add("map", "warn", f"{len(unregistered)} 个任务档案未登记到 MAP.md：{', '.join(unregistered[:4])}")
+    if profile_requires_map(cfg):
+        unregistered = map_unregistered(ws)
+        if unregistered:
+            add("map", "warn", f"{len(unregistered)} 个任务档案未登记到 MAP.md：{', '.join(unregistered[:4])}")
+        else:
+            add("map", "ok", "任务档案均已登记到 MAP.md")
     else:
-        add("map", "ok", "任务档案均已登记到 MAP.md")
+        add("map", "ok", "骨架不强制 MAP.md")
 
     return _report(ws, checks)
 

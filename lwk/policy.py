@@ -17,11 +17,11 @@ GITIGNORE_END = "# <<< lwk managed <<<"
 CONFIG_SCHEMA = 2
 DEFAULT_KIT_REF = "v2"
 DEFAULT_KIT_NAME = "lwk_v2"
-DEFAULT_PROFILE = "generic"
+DEFAULT_PROFILE = "generic"  # workspace 的旧别名，见下面的 PROFILE_ALIASES
 INSTALL_MODES = ("submodule", "global")  # 套件的安装方式：作为工作区的子模块，或全局安装的 lwk 命令
 DEFAULT_HARNESSES = ("claude-code", "generic")  # 旧配置没写 harnesses 时的兼容默认：保持生成 CLAUDE.md 与技能链接
 
-# 工作区仓库必须入库的 LWK 相关文件（相对工作区根）。
+# 工作区仓库必须入库的 LWK 相关文件（相对工作区根）。必备清单按 profile 与宿主动态算，见 required_assets。
 REQUIRED_ASSETS = (
     "AGENTS.md",
     "CLAUDE.md",
@@ -79,12 +79,37 @@ def gitattributes_scoped_text() -> str:
 
 
 # 目录骨架。dirs 为工作区根下建立的目录；keep 中的空目录用 .gitkeep 保留，使克隆后结构可见。
+# minimal 零目录侵入，接入已有项目时不建目录、不强制 MAP.md；workspace 是完整伞仓库骨架；
+# generic 是 workspace 的旧别名，保留它保证既有配置与测试零破坏。
 PROFILES = {
-    "generic": {
+    "minimal": {"dirs": (), "keep": (), "requires_map": False, "agents_template": "agents_minimal.md"},
+    "workspace": {
         "dirs": ("doc", "harness", "task", "tmp"),
         "keep": ("doc", "harness", "task"),
+        "requires_map": True,
+        "agents_template": "agents.md",
     },
 }
+PROFILE_ALIASES = {"generic": "workspace"}
+
+
+def profile_of(cfg: Dict[str, Any]) -> str:
+    """配置里的目录骨架名（别名不展开，展示用）。"""
+    return str(cfg.get("profile") or DEFAULT_PROFILE)
+
+
+def profile_spec(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """骨架定义（别名展开后的 PROFILES 条目）。不认识的名字由调用方报错。"""
+    name = profile_of(cfg)
+    return PROFILES.get(name) or PROFILES.get(PROFILE_ALIASES.get(name, "")) or {}
+
+
+def profile_requires_map(cfg: Dict[str, Any]) -> bool:
+    """该骨架是否强制 MAP.md。minimal 不强制。"""
+    return bool(profile_spec(cfg).get("requires_map", False))
+
+
+KNOWN_PROFILES: Tuple[str, ...] = tuple(sorted(set(PROFILES) | set(PROFILE_ALIASES)))
 
 
 def match_pattern(rel: str, pat: str) -> bool:
@@ -166,8 +191,10 @@ def hooks_enabled(cfg: Dict[str, Any]) -> bool:
 
 
 def required_assets(cfg: Dict[str, Any]) -> Tuple[str, ...]:
-    """必备文件按宿主列表计算：CLAUDE.md 只在启用 claude-code 时必备。"""
-    assets = [a for a in REQUIRED_ASSETS if a != "CLAUDE.md"]
+    """必备文件按宿主列表与目录骨架计算：CLAUDE.md 只在启用 claude-code 时必备，MAP.md 只在骨架要求时必备。"""
+    assets = ["AGENTS.md", ".gitignore", ".lwk/config.json"]
     if "claude-code" in harnesses(cfg):
         assets.insert(1, "CLAUDE.md")
+    if profile_requires_map(cfg):
+        assets.append("MAP.md")
     return tuple(assets)

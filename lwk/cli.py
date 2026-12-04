@@ -16,7 +16,7 @@ from .install import doctor_workspace, init_workspace, load_config, sync_workspa
 from .hooks import run_hook
 from .memory import HARDEN_DAYS, KINDS, STALE_DAYS, STATUSES
 from .pkg import PKG_STATUSES, TIERS
-from .policy import DEFAULT_KIT_NAME, DEFAULT_KIT_REF, DEFAULT_PROFILE, PROFILES, harnesses as effective_harnesses, hooks_enabled
+from .policy import DEFAULT_KIT_NAME, DEFAULT_KIT_REF, DEFAULT_PROFILE, KNOWN_PROFILES, harnesses as effective_harnesses, hooks_enabled
 from .render import workspace_context
 
 
@@ -46,7 +46,10 @@ def build_parser() -> argparse.ArgumentParser:
     i = sub.add_parser("init", help="初始化工作区：git init、挂套件子模块、写配置，然后同步受管文件", parents=[common])
     i.add_argument("--target", help="目标目录（默认当前目录）")
     i.add_argument("--name", help="工作区名称（默认目录名）")
-    i.add_argument("--profile", default=DEFAULT_PROFILE, help=f"目录骨架，可选：{', '.join(PROFILES)}")
+    i.add_argument("--profile", default=DEFAULT_PROFILE, help=f"目录骨架，可选：{', '.join(KNOWN_PROFILES)}（generic 等价于 workspace）")
+    i.add_argument("--mode", default="submodule", choices=("submodule", "global"), help="安装方式：挂子模块（缺省）或用全局安装的 lwk 命令")
+    i.add_argument("--harness", action="append", default=None, help="启用的宿主，可多次或逗号分隔（缺省 claude-code,generic）")
+    i.add_argument("--enable-hooks", action="store_true", help="生成宿主 hook 配置（配置的 hooksEnabled=true）")
     i.add_argument("--kit-url", help="工作区里还没有套件子模块时，用它添加子模块")
     i.add_argument("--kit-ref", default=DEFAULT_KIT_REF, help="套件分支或标签")
     i.add_argument("--kit-name", default=None, help=f"套件子模块目录名（默认 {DEFAULT_KIT_NAME}）")
@@ -551,13 +554,17 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if args.cmd == "init":
             target = Path(args.target).resolve() if args.target else Path.cwd().resolve()
+            harness_list = [h for chunk in (args.harness or []) for h in chunk.split(",") if h.strip()] or None
             res = init_workspace(
                 target,
                 name=args.name,
                 profile=args.profile,
+                mode=args.mode,
                 kit_url=args.kit_url,
                 kit_ref=args.kit_ref,
                 kit_name=args.kit_name,
+                harnesses_list=harness_list,
+                enable_hooks=args.enable_hooks,
             )
             if as_json:
                 _emit(res, True)

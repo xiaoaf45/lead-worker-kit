@@ -401,6 +401,88 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(by["config"]["status"], "fail")
         self.assertFalse(rep["ok"])
 
+    def test_assets_root_falls_back_for_global_install(self):
+        """全局安装（pipx／uv）时套件代码在 site-packages，运行资产按 sys.prefix/share 回退解析。"""
+        import lwk
+        from lwk import render
+
+        fake_prefix = self.base / "fake-prefix"
+        assets = fake_prefix / "share" / "lead-worker-kit"
+        (assets / "templates").mkdir(parents=True)
+        (assets / "VERSION").write_text("9.9.9-test\n", encoding="utf-8")
+        (assets / "templates" / "agents.md").write_text("# fake template ${name}\n", encoding="utf-8")
+        site_packages = self.base / "site-packages" / "lwk"
+        site_packages.mkdir(parents=True)
+        with patch.object(lwk, "KIT_ROOT", site_packages), patch.object(lwk.sys, "prefix", str(fake_prefix)):
+            self.assertEqual(lwk.assets_root(), assets)
+            self.assertEqual(lwk.kit_version(), "9.9.9-test")
+            self.assertIn("# fake template 演示", render.load_template("agents.md").replace("${name}", "演示"))
+        self.assertEqual(
+            lwk.kit_version(),
+            (lwk.KIT_ROOT / "VERSION").read_text(encoding="utf-8").strip(),
+            "仓库检出时仍读套件仓库的 VERSION",
+        )
+
+    def test_resolve_walks_up_from_cwd_when_kit_is_outside_any_workspace(self):
+        """全局安装下 KIT_ROOT 不在任何工作区：定位回落到当前目录向上查找。"""
+        import lwk
+
+        cwd = os.getcwd()
+        try:
+            os.chdir(self.ws)
+            with patch.object(lwk, "KIT_ROOT", self.base / "site-packages" / "lwk"):
+                self.assertEqual(lwk.resolve_workspace_root(), self.ws.resolve())
+        finally:
+            os.chdir(cwd)
+
+    def test_global_minimal_into_existing_project(self):
+        """global + minimal 接入已有项目：零目录侵入、不建 MAP、不挂子模块，doctor 全绿。"""
+        old = self._existing_project_with_crlf_file("全局接入")
+        old_sub = '[submodule "vendor"]\n\tpath = vendor\n\turl = https://example.invalid/v.git\n\tbranch = main\n'
+        (old / ".gitmodules").write_text(old_sub, encoding="utf-8")
+        git_in(old, "add", ".gitmodules")
+        git_in(old, "commit", "-q", "-m", "已有别的子模块")
+
+        res = init_workspace(old, name="全局接入", profile="minimal", mode="global")
+        cfg = json.loads((old / ".lwk" / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["installMode"], "global")
+        self.assertNotIn("kit", cfg)
+        self.assertEqual(cfg["profile"], "minimal")
+        for d in ("doc", "harness", "task", "tmp", "lwk_v2", "vendor"):
+            self.assertFalse((old / d).exists(), f"minimal + global 不建 {d}")
+        self.assertFalse((old / "MAP.md").exists())
+        agents = (old / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("由项目自行补充", agents, "minimal 的通用段是中性模板")
+        self.assertIn(AGENTS_BEGIN, agents)
+        self.assertIn("以 `lwk` 调用", agents)
+        self.assertEqual(self._touched_status(old, "src/a.txt"), [], "已有 CRLF 文件不受影响")
+
+        rep = doctor_workspace(old)
+        by = {c["name"]: c for c in rep["checks"]}
+        self.assertEqual(by["kit"]["status"], "ok")
+        self.assertIn("全局模式", by["kit"]["detail"])
+        self.assertNotIn("kit:remote", by)
+        self.assertNotIn("kit:url", by, "别的子模块的地址不算到套件头上")
+        self.assertNotIn("kit:ref", by)
+        self.assertEqual(by["claude_md"]["status"], "ok", "缺省 harnesses 含 claude-code：CLAUDE.md 照常生成")
+        self.assertEqual(by["map"]["status"], "ok", "minimal 不强制 MAP.md")
+        self.assertEqual(by["skeleton"]["status"], "ok")
+        git_in(old, "add", "-A")
+        git_in(old, "commit", "-q", "-m", "接入 LWK（global + minimal）")
+        rep = doctor_workspace(old)
+        self.assertTrue(rep["ok"], [c for c in rep["checks"] if c["status"] != "ok"])
+        self.assertEqual(sync_workspace(old).changed, [])
+
+    def test_workspace_alias_matches_generic(self):
+        """profile 写 workspace 与 generic 完全等价（别名保留给旧配置）。"""
+        cfg = self.load_ws_config()
+        cfg["profile"] = "workspace"
+        self.write_config(cfg)
+        self.assertEqual(sync_workspace(self.ws).changed, [])
+        st = self.statuses()
+        self.assertEqual(st["skeleton"], "ok")
+        self.assertEqual(st["map"], "ok")
+
     def test_kit_workspace_takes_priority_over_cwd(self):
         """命令以绝对路径从别处调用时，定位到套件所在的工作区，而不是当前目录所在的工作区。
 
@@ -408,16 +490,23 @@ class WorkspaceTests(unittest.TestCase):
         所以两段都显式指定套件位置，结论不取决于测试从哪里运行。
         """
         import lwk
+        import lwk.render as render_mod
+        from lwk import cli  # noqa: F401
 
         other = self.base / "另一个工作区"
         init_workspace(other, kit_url=str(self.kit))
         kit_in_ws = self.ws / "lwk_v2"
+        real_assets = lwk.KIT_ROOT
         cwd = os.getcwd()
         try:
             os.chdir(other)
             with patch.object(lwk, "KIT_ROOT", self.base / "不在工作区里的套件"):
                 self.assertEqual(lwk.resolve_workspace_root(), other.resolve(), "套件不在工作区里时，按当前目录定位")
-            with patch.object(lwk, "KIT_ROOT", kit_in_ws), patch.object(install, "KIT_ROOT", kit_in_ws):
+            with (
+                patch.object(lwk, "KIT_ROOT", kit_in_ws),
+                patch.object(install, "KIT_ROOT", kit_in_ws),
+                patch.object(render_mod, "assets_root", lambda: real_assets),
+            ):
                 self.assertEqual(lwk.resolve_workspace_root(), self.ws.resolve())
                 self.assertEqual(sync_workspace(lwk.resolve_workspace_root()).changed, [])
         finally:
