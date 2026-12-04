@@ -10,10 +10,12 @@ from typing import Any, List, Optional
 
 from . import __version__, norm_posix, resolve_workspace_root
 from . import memory as mem
+from . import pkg as pkg_mod
 from .adapters import detect_harnesses, get_adapter, list_adapters
 from .install import doctor_workspace, init_workspace, load_config, sync_workspace, update_config
 from .hooks import run_hook
 from .memory import HARDEN_DAYS, KINDS, STALE_DAYS, STATUSES
+from .pkg import PKG_STATUSES, TIERS
 from .policy import DEFAULT_KIT_NAME, DEFAULT_KIT_REF, DEFAULT_PROFILE, PROFILES, harnesses as effective_harnesses, hooks_enabled
 from .render import workspace_context
 
@@ -68,6 +70,54 @@ def build_parser() -> argparse.ArgumentParser:
     hk.add_argument("event", help="宿主的事件名（SessionStart、PreToolUse、Stop）或标准名（session-start 等）")
     hk.add_argument("--dry-run", action="store_true", help="只输出诊断 JSON，不真的拦截（退出码 0）")
     hk.add_argument("--input-file", help="从文件读宿主给的 stdin JSON（缺省读标准输入）")
+
+    pg = sub.add_parser("pkg", help="派单与验收：任务包的创建、激活、核查与裁定", parents=[common])
+    pgsub = pg.add_subparsers(dest="pkg_cmd", required=True)
+    pc = pgsub.add_parser("create", help="创建并派发一个任务包（冻结输入与基准，自动注入记忆）", parents=[common])
+    pc.add_argument("--id", required=True, help="包编号（字母开头，2–32 位字母、数字、- 或 _）")
+    pc.add_argument("--tier", required=True, choices=sorted(TIERS), help="体量：S 单点快修、M 模块级、L 跨模块")
+    pc.add_argument("--role", required=True, help="执行角色，如 builder、challenger")
+    pc.add_argument("--goal", required=True, help="目标与验收判据")
+    pc.add_argument("--allow", required=True, help="写入范围白名单，逗号分隔的 glob")
+    pc.add_argument("--inputs", default="", help="只读输入，逗号分隔；冻结为路径加 SHA256")
+    pc.add_argument("--stage", default="", help="按阶段召回记忆")
+    pc.add_argument("--query", nargs="*", default=[], help="按关键词召回记忆")
+    pc.add_argument("--executor", default="", help="声明的实际执行者（复核包必填）")
+    pc.add_argument("--review-mode", dest="review_mode", default="", choices=("", "cross_engine", "same_host_isolated"), help="复核包的盲审声明")
+    pgsub.add_parser("list", help="列出任务包", parents=[common]).add_argument("--status", choices=sorted(PKG_STATUSES))
+    pshow = pgsub.add_parser("show", help="看一个包的元数据与派发卡", parents=[common])
+    pshow.add_argument("pkg_id")
+    pact = pgsub.add_parser("activate", help="激活包（写 .lwk/cache/active_pkg）；不带编号时显示当前激活包，--clear 清除", parents=[common])
+    pact.add_argument("pkg_id", nargs="?")
+    pact.add_argument("--clear", action="store_true", help="清除激活状态")
+    pchk = pgsub.add_parser("check", help="收件硬核查：越界、回执、记忆核销、盲审声明、候选入池", parents=[common])
+    pchk.add_argument("pkg_id")
+    pchk.add_argument("--receipt", default="", help="用另一份回执文件核查（缺省用包目录里的 receipt.md）")
+    pacc = pgsub.add_parser("accept", help="收件（只允许自检通过后的包）", parents=[common])
+    pacc.add_argument("pkg_id")
+    prj = pgsub.add_parser("reject", help="退修：写明退修点，状态回 dispatched", parents=[common])
+    prj.add_argument("pkg_id")
+    prj.add_argument("--reason", required=True)
+    pab = pgsub.add_parser("abandon", help="放弃一个包", parents=[common])
+    pab.add_argument("pkg_id")
+    pab.add_argument("--reason", required=True)
+    psu = pgsub.add_parser("supersede", help="用一个新包取代旧包", parents=[common])
+    psu.add_argument("old_id")
+    psu.add_argument("--by", required=True, dest="new_id", help="新包编号（要先创建）")
+
+    sub.add_parser("status", help="看板：任务包、活跃包、候选池与记忆的健康摘要", parents=[common])
+
+    ib = sub.add_parser("inbox", help="候选池：列出、转正入库、不采纳", parents=[common])
+    ibsub = ib.add_subparsers(dest="inbox_cmd", required=True)
+    ibl = ibsub.add_parser("list", help="列出候选（默认只列待裁定）", parents=[common])
+    ibl.add_argument("--status", choices=("pending", "adopted", "dismissed"))
+    iba = ibsub.add_parser("adopt", help="转正入库：写一张记忆卡（lwk memory add）", parents=[common])
+    iba.add_argument("candidate_id", help="候选编号，如 cand-001")
+    iba.add_argument("--kind", choices=("pitfall", "decision"), default="pitfall", help="入库的卡片类型")
+    iba.add_argument("--force", action="store_true", help="疑似与已有卡片重复也写入")
+    ibd = ibsub.add_parser("dismiss", help="不采纳：写明理由", parents=[common])
+    ibd.add_argument("candidate_id")
+    ibd.add_argument("--reason", required=True)
 
     m = sub.add_parser("memory", help="项目记忆：常驻协议、坑卡、决策，一卡一文件", parents=[common])
     msub = m.add_subparsers(dest="memory_cmd", required=True)
@@ -359,6 +409,126 @@ def _run_adapter(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
     return 0
 
 
+def _run_pkg(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
+    cmd = args.pkg_cmd
+    if cmd == "create":
+        meta = pkg_mod.create_pkg(
+            ws,
+            pkg_id=args.id,
+            tier=args.tier,
+            role=args.role,
+            goal=args.goal,
+            allow=args.allow.split(","),
+            inputs=tuple(mem.split_list(args.inputs)),
+            stage=args.stage or None,
+            query=tuple(args.query),
+            executor=args.executor,
+            review_mode=args.review_mode,
+        )
+        if as_json:
+            _emit(meta, True)
+        else:
+            injected = "、".join(meta["injectedMemoryIds"]) or "（无）"
+            print(f"已创建包 {meta['id']}（{PKG_STATUSES[meta['status']]}）")
+            print(f"派发卡：{norm_posix(pkg_mod.pkg_dir(ws, meta['id']) / 'dispatch.md')}")
+            print(f"回执：{norm_posix(pkg_mod.receipt_path(ws, meta['id']))}")
+            print(f"注入记忆：{injected}")
+            print(f"下一步：把派发卡交给 worker；worker 会话设置环境变量 LWK_ACTIVE_PKG={meta['id']}")
+        return 0
+
+    if cmd == "list":
+        pkgs = pkg_mod.list_pkgs(ws)
+        if args.status:
+            pkgs = [m for m in pkgs if m.get("status") == args.status]
+        if as_json:
+            _emit({"pkgs": pkgs}, True)
+        else:
+            print(f"共 {len(pkgs)} 个包")
+            for m in pkgs:
+                print(f"{m['id']}  {PKG_STATUSES.get(m.get('status'), m.get('status'))}  {m.get('tier')}  {m.get('role')}  {m.get('goal')}")
+        return 0
+
+    if cmd == "show":
+        meta = pkg_mod.load_meta(ws, args.pkg_id)
+        if as_json:
+            _emit(meta, True)
+        else:
+            print(json.dumps(meta, ensure_ascii=False, indent=2))
+            print()
+            dispatch = pkg_mod.pkg_dir(ws, args.pkg_id) / "dispatch.md"
+            print(dispatch.read_text(encoding="utf-8"))
+        return 0
+
+    if cmd == "activate":
+        message = pkg_mod.activate(ws, args.pkg_id, clear=args.clear)
+        _emit(message, as_json)
+        return 0
+
+    if cmd == "check":
+        rep = pkg_mod.check_pkg(ws, args.pkg_id, receipt_override=args.receipt)
+        if as_json:
+            _emit(rep, True)
+        else:
+            for c in rep["checks"]:
+                line = f"[{c['status'].upper():4}] {c['name']}"
+                if c["detail"]:
+                    line += f"：{c['detail']}"
+                print(line)
+            print(f"\n结论：{'通过' if rep['ok'] else '未通过'}")
+        return 0 if rep["ok"] else 1
+
+    if cmd == "accept":
+        out = pkg_mod.accept_pkg(ws, args.pkg_id)
+        suffix = "，激活状态已清除" if out["activeCleared"] else ""
+        _emit(f"已收件 {out['id']}（accepted）{suffix}", as_json)
+        return 0
+
+    if cmd == "reject":
+        out = pkg_mod.reject_pkg(ws, args.pkg_id, args.reason)
+        _emit(f"已退修 {out['id']}（回 dispatched）：{out['reason']}", as_json)
+        return 0
+
+    if cmd == "abandon":
+        out = pkg_mod.abandon_pkg(ws, args.pkg_id, args.reason)
+        _emit(f"已放弃 {out['id']}（abandoned）", as_json)
+        return 0
+
+    if cmd == "supersede":
+        out = pkg_mod.supersede_pkg(ws, args.old_id, args.new_id)
+        _emit(f"{out['old']} 已标记为被 {out['new']} 取代", as_json)
+        return 0
+
+    return 0
+
+
+def _run_inbox(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
+    cmd = args.inbox_cmd
+    if cmd == "list":
+        entries = pkg_mod.inbox_entries(ws)
+        if args.status:
+            entries = [e for e in entries if e.get("status") == args.status]
+        else:
+            entries = [e for e in entries if e.get("status") == "pending"]
+        if as_json:
+            _emit({"candidates": entries}, True)
+        else:
+            if not entries:
+                print("候选池没有待裁定的条目")
+            for e in entries:
+                note = f"（{e['note']}）" if e.get("note") else ""
+                print(f"{e['cid']}  [{e.get('status')}]  来自 {e.get('pkg')}：{e.get('text')}{note}")
+        return 0
+    if cmd == "adopt":
+        out = pkg_mod.adopt_candidate(ws, args.candidate_id, kind=args.kind, force=args.force)
+        _emit(f"已入库 {out['card']}（{args.kind}）：{out['title']}", as_json)
+        return 0
+    if cmd == "dismiss":
+        out = pkg_mod.dismiss_candidate(ws, args.candidate_id, args.reason)
+        _emit(f"已不采纳 {out['cid']}：{args.reason}", as_json)
+        return 0
+    return 0
+
+
 def _print_doctor(report: dict) -> None:
     for c in report["checks"]:
         line = f"[{c['status'].upper():4}] {c['name']}"
@@ -410,6 +580,27 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if args.cmd == "adapter":
             return _run_adapter(args, ws, as_json)
+
+        if args.cmd == "pkg":
+            return _run_pkg(args, ws, as_json)
+
+        if args.cmd == "inbox":
+            return _run_inbox(args, ws, as_json)
+
+        if args.cmd == "status":
+            rep = pkg_mod.status_summary(ws)
+            if as_json:
+                _emit(rep, True)
+            else:
+                counts = rep["pkgs"]["counts"]
+                parts = "、".join(f"{label} {n}" for s, n in counts.items() if (label := PKG_STATUSES[s]) and n)
+                print(f"工作区：{rep['workspace']}")
+                print(f"派单包：共 {rep['pkgs']['total']}" + (f"（{parts}）" if parts else ""))
+                print(f"活跃包：{rep['activePkg'] or '（无）'}")
+                print(f"候选池：待裁定 {rep['inbox']['pending']}，已入库 {rep['inbox']['adopted']}，已不采纳 {rep['inbox']['dismissed']}（共 {rep['inbox']['total']}）")
+                c = rep["memory"]["counts"]
+                print(f"记忆：生效 {c['active']}（常驻协议 {c['protocol']}、坑卡 {c['pitfall']}、决策 {c['decision']}）" + ("；有该整理的项，运行 lwk memory review" if rep["memory"]["todo"] else ""))
+            return 0
 
         if args.cmd == "sync":
             res = sync_workspace(ws)

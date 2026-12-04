@@ -1,0 +1,391 @@
+"""派单与验收引擎的行为测试：包的创建与输入冻结、激活、pkg check 的五项核查、状态机与候选池裁定、看板。
+
+全部在临时目录里建 git 工作区，不触碰真实仓库。
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+from pathlib import Path
+
+KIT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(KIT_ROOT))
+
+from lwk import cli, hooks, pkg  # noqa: E402
+from lwk.memory import CardError, add_card, read_card  # noqa: E402
+from lwk.pkg import PkgError, RECEIPT_SECTIONS  # noqa: E402
+
+GIT_IDENTITY = ("-c", "user.name=lwk-test", "-c", "user.email=lwk-test@example.invalid")
+PKG = "pkg-t1"
+GLOBS = "doc/**,任务/*.md"
+import re
+
+
+def set_section(text: str, heading: str, content: str) -> str:
+    """整节重写：从标题后的空行起，到下一个标题或文末。可重复调用。"""
+    pattern = re.compile(rf"({re.escape(heading)}\n\n).*?(?=\n\n## |\Z)", re.S)
+    return pattern.sub(lambda m: m.group(1) + content, text)
+
+
+def git_in(cwd: Path, *args: str) -> str:
+    res = subprocess.run(
+        ["git", *GIT_IDENTITY, *args], cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace"
+    )
+    return res.stdout
+
+
+class PkgTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="lwk_pkg_")
+        self.ws = Path(self._tmp.name) / "工作区"
+        (self.ws / ".lwk").mkdir(parents=True)
+        (self.ws / ".lwk" / "config.json").write_text(
+            json.dumps({"schemaVersion": 2, "workspace": "演示", "profile": "generic"}), encoding="utf-8"
+        )
+        git_in(self.ws, "init", "-b", "main")
+        self.write("doc/a.md", "# 文档\n")
+        self.write("src/a.py", "print(1)\n")
+        git_in(self.ws, "add", "-A")
+        git_in(self.ws, "commit", "-q", "-m", "init")
+        add_card(self.ws, kind="protocol", title="推送前先经用户确认", body="## 要求\n\n报给用户，同意后再推。\n")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def write(self, rel: str, text: str) -> Path:
+        path = self.ws / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+        return path
+
+    def create(self, pkg_id: str = PKG, **kw) -> dict:
+        kwargs = dict(tier="M", role="builder", goal="写文档", allow=GLOBS.split(","))
+        kwargs.update(kw)
+        return pkg.create_pkg(self.ws, pkg_id=pkg_id, **kwargs)
+
+    def fill_receipt(self, pkg_id: str = PKG, *, memory_line: str = "", candidates: tuple = ()) -> Path:
+        """把回执填成能过核查的样子；注入记忆的落实行与候选条目按需给。可重复调用（整节重写）。"""
+        path = self.ws / ".lwk" / "records" / pkg_id / "receipt.md"
+        text = path.read_text(encoding="utf-8")
+        meta = pkg.load_meta(self.ws, pkg_id)
+        if not memory_line:
+            memory_line = "、".join(
+                f"{cid} 落实到 doc/a.md 的说明段" for cid in (meta.get("injectedMemoryIds") or [])
+            ) or "（本包没有注入记忆）"
+        items = "\n".join(f"- {c}" for c in candidates) or "（无）"
+        for section in RECEIPT_SECTIONS:
+            if section.startswith("## 三"):
+                content = memory_line
+            elif section.startswith("## 五"):
+                content = items
+            else:
+                content = "已如实填写"
+            text = set_section(text, section, content)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def ok(self, *args: str) -> str:
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["--workspace", str(self.ws), *args])
+        self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+        return out.getvalue()
+
+    # ───────────────────────── 创建与派发 ─────────────────────────
+
+    def test_create_freezes_inputs_and_renders_dispatch(self):
+        meta = self.create(inputs=("doc/a.md",))
+        self.assertEqual(meta["status"], "dispatched")
+        self.assertEqual(meta["baseCommit"], git_in(self.ws, "rev-parse", "HEAD").strip())
+        self.assertEqual(list(meta["inputs"]), ["doc/a.md"])
+        self.assertTrue(meta["inputs"]["doc/a.md"])
+        self.assertIn("PRO-001", meta["injectedMemoryIds"], "生效中的常驻协议必被注入")
+        dispatch = (self.ws / ".lwk" / "records" / PKG / "dispatch.md").read_text(encoding="utf-8")
+        self.assertIn("写文档", dispatch)
+        self.assertIn("doc/**", dispatch)
+        self.assertIn("PRO-001 推送前先经用户确认", dispatch, "注入记忆的全文随派发卡带出去")
+        self.assertIn("盲审", dispatch, "带当前宿主的派单提示")
+        receipt = (self.ws / ".lwk" / "records" / PKG / "receipt.md").read_text(encoding="utf-8")
+        for section in RECEIPT_SECTIONS:
+            self.assertIn(section, receipt)
+        git_in(self.ws, "add", "-A")
+        git_in(self.ws, "commit", "-q", "-m", "pkg: 创建任务包")
+        st = self.ok("status")
+        self.assertIn("派单包：共 1（已派发 1）", st)
+
+    def test_create_recalls_by_stage_query_and_role(self):
+        add_card(self.ws, kind="pitfall", title="阶段二的坑", stages=("S2",), keywords=("链接",), body="## 现象\n\nx\n")
+        card = add_card(self.ws, kind="pitfall", title="给 builder 的坑", body="## 现象\n\ny\n")
+        card.extra["roles"] = "builder"
+        card.updated = ""
+        from lwk.memory import write_card
+
+        write_card(card)
+        meta = self.create(stage="S2")
+        self.assertIn("PIT-001", meta["injectedMemoryIds"])
+        self.assertIn("PIT-002", meta["injectedMemoryIds"], "没写 roles 的卡对所有角色适用")
+        self.assertNotIn("GPIT-006", meta["injectedMemoryIds"], "只给 lead 的通用卡不注入 builder 的包")
+        meta2 = self.create("pkg-t2", tier="S", role="challenger", goal="复核", allow=["doc/**"], stage="S2")
+        self.assertIn("PIT-001", meta2["injectedMemoryIds"])
+        self.assertNotIn("PIT-002", meta2["injectedMemoryIds"], "写了 roles 的卡只召回给对应角色")
+
+    def test_create_validations(self):
+        for kwargs, message in (
+            (dict(pkg_id="1bad"), "包编号"),
+            (dict(tier="XL"), "体量"),
+            (dict(role="  "), "角色"),
+            (dict(goal=""), "目标"),
+            (dict(allow=[" "]), "写入范围"),
+        ):
+            with self.subTest(**kwargs):
+                with self.assertRaises(PkgError) as ctx:
+                    self.create(**kwargs)
+                self.assertIn(message, str(ctx.exception))
+        self.create()
+        with self.assertRaises(PkgError):
+            self.create()  # 编号已存在
+        with self.assertRaises(PkgError) as ctx:
+            self.create(inputs=("../outside.md",))
+        self.assertIn("不在工作区内", str(ctx.exception))
+        with self.assertRaises(PkgError):
+            self.create(inputs=("missing.md",))
+
+    # ───────────────────────── 激活 ─────────────────────────
+
+    def test_activate_and_clear(self):
+        self.create()
+        self.assertEqual(pkg.activate(self.ws, PKG), f"已激活 {PKG}（worker 会话以环境变量 LWK_ACTIVE_PKG={PKG} 认领）")
+        self.assertEqual(hooks.active_pkg_id(self.ws), PKG)
+        with self.assertRaises(PkgError):
+            pkg.activate(self.ws, "no-such")
+        self.assertIn("已清除", pkg.activate(self.ws, None, clear=True))
+        self.assertIn("本来就没有", pkg.activate(self.ws, None, clear=True))
+        self.assertEqual(hooks.active_pkg_id(self.ws), "")
+        self.create("pkg-t2", tier="S", role="builder", goal="x", allow=["doc/**"])
+        pkg.activate(self.ws, "pkg-t2")
+        self.assertIn("pkg-t2", pkg.activate(self.ws, None))
+    # ───────────────────────── pkg check ① 越界 ─────────────────────────
+
+    def test_check_blocks_out_of_globs(self):
+        self.create()
+        self.write("src/b.py", "print(2)\n")  # 白名单外的新增
+        rep = pkg.check_pkg(self.ws, PKG)
+        self.assertFalse(rep["ok"])
+        changes = next(c for c in rep["checks"] if c["name"] == "changes")
+        self.assertEqual(changes["status"], "fail")
+        self.assertIn("src/b.py", changes["detail"])
+
+        self.write("文档/说明.md", "x\n")  # 中文路径、反斜杠风格写入同样拦（git 报告的是 POSIX 相对路径）
+        rep = pkg.check_pkg(self.ws, PKG)
+        self.assertIn("文档/说明.md", next(c for c in rep["checks"] if c["name"] == "changes")["detail"])
+        meta = pkg.load_meta(self.ws, PKG)
+        self.assertEqual(meta["status"], "dispatched", "核查不过不转 checked")
+
+    def test_check_allows_in_globs_and_package_files(self):
+        self.create()
+        self.write("doc/a.md", "# 改过的文档\n")  # 白名单内的修改
+        self.write("任务/安排.md", "x\n")  # 中文目录的白名单
+        self.fill_receipt()  # 回执写在包目录里，不必列入白名单
+        rep = pkg.check_pkg(self.ws, PKG)
+        self.assertTrue(rep["ok"], [c["detail"] for c in rep["checks"] if c["status"] != "ok"])
+        meta = pkg.load_meta(self.ws, PKG)
+        self.assertEqual(meta["status"], "checked")
+
+    def test_check_ignores_runtime_and_detects_rename(self):
+        self.create()
+        self.write("src/b.py", "print(2)\n")  # 白名单外的新增
+        self.write(".lwk/cache/junk.json", "{}")  # 运行态不参与越界判定
+        rep = pkg.check_pkg(self.ws, PKG)
+        changes = next(c for c in rep["checks"] if c["name"] == "changes")
+        self.assertEqual(changes["status"], "fail", "白名单外的新增仍要拦")
+        self.assertIn("src/b.py", changes["detail"])
+        self.assertNotIn("junk.json", changes["detail"])
+
+        git_in(self.ws, "add", "-A")
+        git_in(self.ws, "commit", "-q", "-m", "worker 中途提交")
+        git_in(self.ws, "mv", "src/a.py", "src/z.py")  # 白名单外的改名：只看新路径
+        rep = pkg.check_pkg(self.ws, PKG)
+        detail = next(c for c in rep["checks"] if c["name"] == "changes")["detail"]
+        self.assertIn("src/z.py", detail)
+        self.assertNotIn("src/a.py", detail, "改名按新路径算一遍就够")
+        self.create("pkg-t2", tier="S", role="builder", goal="x", allow=["doc/**"])
+        git_in(self.ws, "mv", "src/z.py", "src/w.py")
+        rep = pkg.check_pkg(self.ws, "pkg-t2")
+        changes = next(c for c in rep["checks"] if c["name"] == "changes")
+        self.assertEqual(changes["status"], "fail")
+        self.assertIn("src/w.py", changes["detail"], "基准之后的提交也算改动")
+
+    # ───────────────────────── pkg check ②③④ 回执、记忆、盲审 ─────────────────────────
+
+    def test_check_rejects_template_and_missing_receipt(self):
+        self.create()
+        rep = pkg.check_pkg(self.ws, PKG)
+        receipt = next(c for c in rep["checks"] if c["name"] == "receipt")
+        self.assertEqual(receipt["status"], "fail")
+        self.assertIn("占位模板", receipt["detail"])
+        (self.ws / ".lwk" / "records" / PKG / "receipt.md").unlink()
+        rep = pkg.check_pkg(self.ws, PKG)
+        self.assertIn("回执不存在", next(c for c in rep["checks"] if c["name"] == "receipt")["detail"])
+        path = self.write(".lwk/records/pkg-t1/receipt.md", "只有一句话\n")
+        rep = pkg.check_pkg(self.ws, PKG)
+        self.assertIn("缺少必填小节", next(c for c in rep["checks"] if c["name"] == "receipt")["detail"])
+        path.unlink()
+
+    def test_check_memory_verification(self):
+        self.create()
+        meta = pkg.load_meta(self.ws, PKG)
+        ids = meta["injectedMemoryIds"]
+        others = "\n".join(f"{cid} 落实到 doc/a.md 的说明段" for cid in ids if cid != "PRO-001")
+
+        self.fill_receipt(memory_line="（本包没有注入记忆）")
+        rep = pkg.check_pkg(self.ws, PKG)
+        memory = next(c for c in rep["checks"] if c["name"] == "memory")
+        self.assertEqual(memory["status"], "fail")
+        self.assertIn("没有在回执里逐条落实", memory["detail"])
+        self.assertIn("PRO-001", memory["detail"])
+
+        self.fill_receipt(memory_line=(others + "\n" if others else "") + "PRO-001 已阅读，已遵守")
+        rep = pkg.check_pkg(self.ws, PKG)
+        memory = next(c for c in rep["checks"] if c["name"] == "memory")
+        self.assertEqual(memory["status"], "fail", memory["detail"])
+        self.assertIn("没有给出落点", memory["detail"], "只写“已阅读”不算落实")
+        self.assertIn("PRO-001", memory["detail"])
+
+        self.fill_receipt(memory_line=(others + "\n" if others else "") + "PRO-001 不适用：本包不含推送动作")
+        rep = pkg.check_pkg(self.ws, PKG)
+        self.assertTrue(rep["ok"], [c["detail"] for c in rep["checks"] if c["status"] != "ok"])
+
+    def test_check_review_declaration_for_challenger(self):
+        self.create("pkg-r", role="challenger", goal="独立复核", allow=["doc/**"])
+        rep = pkg.check_pkg(self.ws, "pkg-r")
+        review = next(c for c in rep["checks"] if c["name"] == "review")
+        self.assertEqual(review["status"], "fail")
+        self.assertIn("实际执行者", review["detail"])
+
+        meta = pkg.load_meta(self.ws, "pkg-r")
+        meta["executor"] = "claude-code（另一家引擎）"
+        meta["reviewMode"] = "cross_engine"
+        pkg.save_meta(self.ws, "pkg-r", meta, "补盲审声明")
+        self.fill_receipt("pkg-r")
+        rep = pkg.check_pkg(self.ws, "pkg-r")
+        self.assertEqual(next(c for c in rep["checks"] if c["name"] == "review")["status"], "ok")
+
+    # ───────────────────────── pkg check ⑤ 候选入池 ─────────────────────────
+
+    def test_check_extracts_candidates_with_dedupe(self):
+        self.create()
+        self.fill_receipt(candidates=("Windows 上杀毒服务占用新写的文件", "回执要写 NOT_RUN"))
+        rep = pkg.check_pkg(self.ws, PKG)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["candidates"], 2)
+        self.fill_receipt(candidates=("Windows 上杀毒服务占用新写的文件", "命令行写死 python 在 macOS 报错"))
+        rep = pkg.check_pkg(self.ws, PKG)
+        self.assertEqual(rep["candidates"], 1, "同一条候选按指纹去重，不重复入池")
+        entries = pkg.inbox_entries(self.ws)
+        self.assertEqual(
+            [e["cid"] for e in entries],
+            ["cand-001", "cand-002", "cand-003"],
+            "编号不跳号，去重的那条不占新编号",
+        )
+        self.assertEqual([e["status"] for e in entries], ["pending", "pending", "pending"])
+
+    # ───────────────────────── 状态机 ─────────────────────────
+
+    def test_lifecycle_accept_reject_abandon_supersede(self):
+        self.create()
+        with self.assertRaises(PkgError):
+            pkg.accept_pkg(self.ws, PKG)  # 只有自检通过才能收件
+        self.fill_receipt()
+        self.assertTrue(pkg.check_pkg(self.ws, PKG)["ok"])
+        pkg.activate(self.ws, PKG)
+        out = pkg.accept_pkg(self.ws, PKG)
+        self.assertTrue(out["activeCleared"], "收件时清除激活状态")
+        with self.assertRaises(PkgError):
+            pkg.accept_pkg(self.ws, PKG)  # 防重复收件
+
+        self.create("pkg-r", tier="S", role="builder", goal="x", allow=["doc/**"])
+        self.fill_receipt("pkg-r")
+        pkg.check_pkg(self.ws, "pkg-r")
+        out = pkg.reject_pkg(self.ws, "pkg-r", "第二节的验证输出是编的")
+        self.assertEqual(out["status"], "dispatched")
+        self.assertIn("第二节的验证输出是编的", json.dumps(pkg.load_meta(self.ws, "pkg-r")["history"], ensure_ascii=False))
+
+        self.create("pkg-a", tier="S", role="builder", goal="x", allow=["doc/**"])
+        pkg.activate(self.ws, "pkg-a")
+        pkg.abandon_pkg(self.ws, "pkg-a", "需求变了")
+        self.assertEqual(pkg.load_meta(self.ws, "pkg-a")["status"], "abandoned")
+        self.assertEqual(hooks.active_pkg_id(self.ws), "", "放弃时也清激活")
+
+        self.create("pkg-old", tier="S", role="builder", goal="旧目标", allow=["doc/**"])
+        out = pkg.supersede_pkg(self.ws, "pkg-old", PKG)
+        self.assertEqual(pkg.load_meta(self.ws, "pkg-old")["status"], "superseded")
+
+    # ───────────────────────── 候选池裁定与看板 ─────────────────────────
+
+    def seed_inbox(self) -> None:
+        self.create()
+        self.fill_receipt(candidates=("候选一：Windows 上杀毒占用新文件", "候选二：回执的验证段要写 NOT_RUN"))
+        self.assertTrue(pkg.check_pkg(self.ws, PKG)["ok"])
+
+    def test_inbox_adopt_and_dismiss(self):
+        self.seed_inbox()
+        out = pkg.adopt_candidate(self.ws, "cand-001", kind="pitfall")
+        card = read_card(self.ws / ".lwk" / "memory" / f"{out['card']}.md")
+        self.assertIn("来源：包 pkg-t1", card.body)
+        self.assertEqual(card.source, "回执 pkg-t1")
+        entries = {e["cid"]: e for e in pkg.inbox_entries(self.ws)}
+        self.assertEqual(entries["cand-001"]["status"], "adopted")
+        with self.assertRaises(PkgError):
+            pkg.adopt_candidate(self.ws, "cand-001")  # 已裁定的不再处理
+
+        out = pkg.dismiss_candidate(self.ws, "cand-002", "是编的")
+        self.assertEqual(out["status"], "dismissed")
+        with self.assertRaises(PkgError):
+            pkg.dismiss_candidate(self.ws, "cand-002", "再来一次")
+        with self.assertRaises(PkgError):
+            pkg.adopt_candidate(self.ws, "cand-999")
+        self.assertEqual([e["cid"] for e in pkg.inbox_entries(self.ws, ) if e["status"] == "pending"], [])
+
+    def test_inbox_adopt_respects_duplicate_check(self):
+        self.seed_inbox()
+        add_card(self.ws, kind="pitfall", title="候选一：Windows 上杀毒占用新文件", body="## 现象\n\n已有一张一样的卡\n")
+        with self.assertRaises(CardError):
+            pkg.adopt_candidate(self.ws, "cand-001")
+        out = pkg.adopt_candidate(self.ws, "cand-001", force=True)
+        self.assertTrue(out["card"])
+
+    def test_status_summary_and_cli(self):
+        self.seed_inbox()
+        rep = pkg.status_summary(self.ws)
+        self.assertEqual(rep["pkgs"]["total"], 1)
+        self.assertEqual(rep["pkgs"]["counts"]["checked"], 1)
+        self.assertEqual(rep["inbox"]["pending"], 2)
+        self.assertEqual(rep["memory"]["counts"]["protocol"], 1)
+        self.ok("status")
+        out = self.ok("status", "--json")
+        data = json.loads(out)
+        self.assertEqual(data["activePkg"], "")
+
+        # 命令行走通：create → check（回执没填，退出码 1）→ 填回执 → check 过 → accept → status
+        self.ok("pkg", "create", "--id", "pkg-cli", "--tier", "S", "--role", "builder", "--goal", "改文档", "--allow", "doc/**")
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["--workspace", str(self.ws), "pkg", "check", "pkg-cli"])
+        self.assertEqual(code, 1)
+        self.assertIn("[FAIL] receipt", out.getvalue())
+        self.fill_receipt("pkg-cli")
+        self.assertIn("通过", self.ok("pkg", "check", "pkg-cli"))
+        self.assertIn("已收件 pkg-cli", self.ok("pkg", "accept", "pkg-cli"))
+        st = self.ok("status")
+        self.assertIn("派单包：共 2（自检通过 1、已收件 1）", st)
+        self.assertIn("候选池：待裁定 2", st)
+
+
+if __name__ == "__main__":
+    unittest.main()

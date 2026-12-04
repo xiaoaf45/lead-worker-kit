@@ -1,0 +1,603 @@
+"""派单与验收引擎：一个任务包一个目录（.lwk/records/<包编号>/），拒绝单文件状态。
+
+包目录三件套：meta.json（元数据与审计）、dispatch.md（派发卡）、receipt.md（回执模板与实填）。
+候选池 .lwk/inbox.jsonl 只追加与改裁定状态，每条带指纹防重复入池；当前激活包记在
+.lwk/cache/active_pkg（被忽略，不入库）。状态机：dispatched → checked → accepted，
+退修回 dispatched，另有 superseded／abandoned。越界路径与 glob 的判定原语在 lwk/hooks.py，这里只调用。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import subprocess
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from . import norm_posix, now_iso, sha256_file
+from .adapters import detect_harnesses, get_adapter
+from .files import write_text
+from .hooks import (
+    RECEIPT_NAME,
+    PLACEHOLDER_MARKS,
+    active_pkg_id,
+    glob_match,
+    normalize_target,
+    read_pkg_meta,
+)
+from .memory import add_card, load_cards, recall
+from .render import workspace_context
+from .policy import runtime_violation
+
+PKG_STATUSES = {
+    "dispatched": "已派发",
+    "checked": "自检通过",
+    "accepted": "已收件",
+    "rejected": "已退修",
+    "superseded": "已取代",
+    "abandoned": "已放弃",
+}
+TIERS = ("S", "M", "L")
+REVIEW_MODES = ("cross_engine", "same_host_isolated")
+PKG_ID_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,31}")
+RECORDS_DIR = ".lwk/records"
+INBOX_FILE = ".lwk/inbox.jsonl"
+ACTIVE_FILE = ".lwk/cache/active_pkg"
+# 协议文件不参与越界判定：记忆、包目录与候选池本来就该在干活时写。
+EXEMPT_PREFIXES = (f"{RECORDS_DIR}/", ".lwk/memory/", ".lwk/inbox.jsonl")
+RECEIPT_SECTIONS = (
+    "## 一、交付物落点与验收判据",
+    "## 二、实际验证（命令与结果；没跑的写 NOT_RUN 与原因）",
+    "## 三、注入记忆的逐条落实",
+    "## 四、待有权人决定",
+    "## 五、新发现的坑与候选决策",
+    "## 六、实际执行者（执行器、模型、推理档位）",
+)
+
+
+class PkgError(ValueError):
+    """包不存在、状态不允许或内容不合规。"""
+
+
+# ───────────────────────── 存储与状态机 ─────────────────────────
+
+
+def pkg_dir(ws: Path, pkg_id: str) -> Path:
+    return Path(ws) / RECORDS_DIR / pkg_id
+
+
+def meta_path(ws: Path, pkg_id: str) -> Path:
+    return pkg_dir(ws, pkg_id) / "meta.json"
+
+
+def receipt_path(ws: Path, pkg_id: str) -> Path:
+    return pkg_dir(ws, pkg_id) / RECEIPT_NAME
+
+
+def load_meta(ws: Path, pkg_id: str) -> Dict[str, Any]:
+    meta = read_pkg_meta(ws, pkg_id)
+    if meta is None:
+        raise PkgError(f"派发包 {pkg_id} 不存在或 meta.json 读不出（{norm_posix(meta_path(ws, pkg_id))}）")
+    return meta
+
+
+def save_meta(ws: Path, pkg_id: str, meta: Dict[str, Any], what: str) -> None:
+    meta["updated"] = now_iso()
+    meta.setdefault("history", []).append({"at": now_iso(), "what": what})
+    path = meta_path(ws, pkg_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_text(path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+
+
+def list_pkgs(ws: Path) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    root = Path(ws) / RECORDS_DIR
+    if not root.is_dir():
+        return out
+    for path in sorted(root.iterdir()):
+        if path.is_dir() and (path / "meta.json").is_file():
+            try:
+                meta = json.loads((path / "meta.json").read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(meta, dict):
+                out.append(meta)
+    return out
+
+
+def require_status(meta: Dict[str, Any], allowed: Tuple[str, ...], action: str) -> None:
+    if meta.get("status") not in allowed:
+        raise PkgError(
+            f"包 {meta.get('id')} 的状态是 {PKG_STATUSES.get(meta.get('status'), meta.get('status'))}，"
+            f"{action}要求{'、'.join(PKG_STATUSES.get(s, s) for s in allowed)}"
+        )
+
+
+def head_commit(ws: Path) -> str:
+    res = subprocess.run(
+        ["git", "-C", str(ws), "rev-parse", "HEAD"], capture_output=True, text=True, encoding="utf-8", errors="replace"
+    )
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+# ───────────────────────── 创建与派发 ─────────────────────────
+
+
+def freeze_inputs(ws: Path, inputs: Tuple[str, ...]) -> Dict[str, str]:
+    """输入冻结为 {POSIX 相对路径: SHA256}。输入必须存在且在工作区内：防跨仓库越界输入。"""
+    frozen: Dict[str, str] = {}
+    for raw in inputs:
+        rel = normalize_target(ws, raw)
+        if rel is None:
+            raise PkgError(f"输入 {raw} 不在工作区内：派单输入只限本工作区")
+        path = ws / rel
+        if not path.is_file():
+            raise PkgError(f"输入 {rel} 不存在")
+        frozen[rel] = sha256_file(path)
+    return frozen
+
+
+def _host_guide(ws: Path, ctx: Dict[str, str]) -> str:
+    """当前工作区探测到的宿主的派单提示；有专用宿主就用它，否则用通用做法。"""
+    named = [name for name in detect_harnesses(ws) if name != "generic"]
+    if named:
+        return get_adapter(named[0]).dispatch_guide(ctx)
+    return get_adapter("generic").dispatch_guide(ctx)
+
+
+def render_dispatch(ws: Path, meta: Dict[str, Any], cards: List[Any], ctx: Dict[str, str]) -> str:
+    inputs = "；".join(f"`{p}`（SHA256 {h[:12]}…）" for p, h in (meta.get("inputs") or {}).items()) or "（无冻结输入）"
+    globs = "、".join(f"`{g}`" for g in meta.get("allowedWriteGlobs") or [])
+    lines = [
+        f"# 派发卡 {meta['id']}",
+        "",
+        f"- **目标与验收判据**：{meta.get('goal', '')}",
+        f"- **输入（冻结）**：{inputs}",
+        f"- **写入范围**：{globs}；范围外一律不动，回执与包目录内的文件除外",
+        f"- **执行入口**：{meta.get('role')} 角色；规程见 `.agents/skills/lwk-dispatch`",
+        "- **边界与禁止项**：不越界；不可逆动作先请示；不替有权人拍板；发现要改范围外文件才能完成时停下，在回执写明并申请",
+        f"- **注入的记忆**：{'、'.join(meta.get('injectedMemoryIds') or []) or '（无）'}——逐条落实到文件位置、校验或写明不适用，不做“已阅读”",
+        f"- **回执要求**：填 `{RECORDS_DIR}/{meta['id']}/{RECEIPT_NAME}` 的六个小节；收工前运行 `{ctx['cli']} pkg check {meta['id']}`",
+        "",
+        "## 注入的记忆全文",
+        "",
+    ]
+    for c in cards:
+        lines += [f"### {c.id} {c.title}", "", c.body, ""]
+    lines += ["## 当前宿主的派单提示", "", _host_guide(ws, ctx)]
+    return "\n".join(lines) + "\n"
+
+
+def render_receipt(pkg_id: str) -> str:
+    body = "\n\n（待填写）\n\n".join(RECEIPT_SECTIONS)
+    return (
+        f"# 交件回执 {pkg_id}\n\n"
+        "逐节如实填写：留着占位模板会被 `lwk pkg check` 拒收；没跑的检查如实写没跑与原因，不写成已通过。\n\n"
+        f"{body}\n\n"
+        "（收件时，「新发现的坑与候选决策」小节里以 - 开头的每一行会自动入候选池 .lwk/inbox.jsonl。）\n"
+    )
+
+
+def create_pkg(
+    ws: Path,
+    *,
+    pkg_id: str,
+    tier: str,
+    role: str,
+    goal: str,
+    allow: List[str],
+    inputs: Tuple[str, ...] = (),
+    stage: Optional[str] = None,
+    query: Tuple[str, ...] = (),
+    executor: str = "",
+    review_mode: str = "",
+) -> Dict[str, Any]:
+    from .render import workspace_context
+
+    if not PKG_ID_RE.fullmatch(pkg_id):
+        raise PkgError(f"包编号 {pkg_id!r} 不合规（字母开头，2–32 位字母、数字、- 或 _）")
+    if tier not in TIERS:
+        raise PkgError(f"体量 {tier!r} 不合规，可用：{'、'.join(TIERS)}")
+    if not role.strip():
+        raise PkgError("角色不能为空（如 builder、challenger、integrator）")
+    if not goal.strip():
+        raise PkgError("目标不能为空")
+    globs = [g.strip() for g in allow if g.strip()]
+    if not globs:
+        raise PkgError("写入范围不能为空：至少给一个 allowedWriteGlobs")
+    if review_mode and review_mode not in REVIEW_MODES:
+        raise PkgError(f"评审方式 {review_mode!r} 不合规，可用：{'、'.join(REVIEW_MODES)}")
+    dir_ = pkg_dir(ws, pkg_id)
+    frozen = freeze_inputs(ws, inputs)  # 输入的越界与缺失先于“包已存在”报出，哪一个问题都值得先看见
+    if dir_.exists():
+        raise PkgError(f"包 {pkg_id} 已存在（{norm_posix(dir_)}）：换一个编号，或用 lwk pkg show 查看")
+
+    cfg_path = ws / ".lwk" / "config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    ctx = workspace_context(cfg)
+    cards, _ = load_cards(ws, strict=False)
+    recalled = recall(ws, stage=stage, query=query, role=role or None, record=False)
+    injected = [r["id"] for r in recalled]
+
+    meta: Dict[str, Any] = {
+        "id": pkg_id,
+        "status": "dispatched",
+        "tier": tier,
+        "role": role.strip(),
+        "goal": goal.strip(),
+        "baseCommit": head_commit(ws),
+        "inputs": frozen,
+        "allowedWriteGlobs": globs,
+        "injectedMemoryIds": injected,
+        "executor": executor.strip(),
+        "reviewMode": review_mode,
+        "created": now_iso(),
+        "updated": "",
+        "history": [],
+    }
+    save_meta(ws, pkg_id, meta, f"创建并派发（tier {tier}，role {role.strip()}）")
+    write_text(dir_ / "dispatch.md", render_dispatch(ws, meta, [c for c in cards if c.id in injected], ctx))
+    write_text(dir_ / RECEIPT_NAME, render_receipt(pkg_id))
+    return meta
+
+
+# ───────────────────────── 激活 ─────────────────────────
+
+
+def activate(ws: Path, pkg_id: Optional[str], clear: bool = False) -> str:
+    """设置或清除当前激活包（.lwk/cache/active_pkg，被忽略）。返回动作说明。"""
+    path = ws / ACTIVE_FILE
+    if clear:
+        if path.exists():
+            path.unlink()
+            return "已清除激活包"
+        return "本来就没有激活包"
+    if pkg_id is None:
+        current = active_pkg_id(ws)
+        return f"当前激活包：{current or '（无）'}"
+    load_meta(ws, pkg_id)  # 不存在的包拒绝激活
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{pkg_id}\n", encoding="utf-8")
+    return f"已激活 {pkg_id}（worker 会话以环境变量 LWK_ACTIVE_PKG={pkg_id} 认领）"
+
+
+# ───────────────────────── 核查 ─────────────────────────
+
+
+def _collect_changes(ws: Path, base: str) -> List[str]:
+    """包基准以来全部改动：工作树状态（含未跟踪）∪ 与基准提交的 diff（含已提交的改动）。POSIX 相对路径。"""
+    out: List[str] = []
+
+    def run(*args: str) -> str:
+        res = subprocess.run(
+            ["git", "-C", str(ws), *args], capture_output=True, text=True, encoding="utf-8", errors="replace"
+        )
+        return res.stdout if res.returncode == 0 else ""
+
+    tokens = run("status", "--porcelain", "--untracked-files=all", "-z").split("\0")
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if not token:
+            i += 1
+            continue
+        out.append(norm_posix(token[3:]))
+        if token[0] in "RC" and i + 1 < len(tokens):  # 改名条目后面跟原路径
+            i += 1
+        i += 1
+    if base:
+        out += [norm_posix(p) for p in run("diff", "--name-only", "-z", base).split("\0") if p]
+    seen: List[str] = []
+    for p in out:
+        if p and p not in seen:
+            seen.append(p)
+    return seen
+
+
+def _check_changes(ws: Path, meta: Dict[str, Any]) -> Tuple[str, str]:
+    pkg_prefix = f"{RECORDS_DIR}/{meta['id']}/"
+    globs = [str(g) for g in meta.get("allowedWriteGlobs") or []]
+    bad: List[str] = []
+    for raw in _collect_changes(ws, str(meta.get("baseCommit") or "")):
+        if any(raw.startswith(p) for p in EXEMPT_PREFIXES) or runtime_violation(raw):
+            continue  # 协议文件与运行态不在越界判定之内
+        if any(glob_match(raw, g) for g in globs):
+            continue
+        bad.append(raw)
+    if bad:
+        shown = "、".join(bad[:6]) + ("…" if len(bad) > 6 else "")
+        return "fail", f"{len(bad)} 处改动越界（包 {meta['id']}）：{shown}。授权白名单：{'、'.join(globs)}"
+    return "ok", "实际改动全部落在授权白名单内" + (f"（基准 {str(meta.get('baseCommit'))[:8]}）" if meta.get("baseCommit") else "")
+
+
+def _check_receipt(ws: Path, meta: Dict[str, Any], receipt_override: str) -> Tuple[str, str, str]:
+    path = Path(receipt_override) if receipt_override else receipt_path(ws, meta["id"])
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return "fail", f"回执不存在：{norm_posix(path)}", ""
+    missing = [s for s in RECEIPT_SECTIONS if s not in text]
+    if missing:
+        return "fail", "回执缺少必填小节：" + "、".join(s[3:].split("（")[0] for s in missing), text
+    marks = [m for m in PLACEHOLDER_MARKS if m in text]
+    if marks:
+        return "fail", f"回执还是占位模板（{'、'.join(marks)}）：逐节如实填写后再查", text
+    return "ok", "回执六个小节齐全，没有占位词", text
+
+
+def _check_memory_lines(meta: Dict[str, Any], receipt_text: str) -> Tuple[str, str]:
+    ids = meta.get("injectedMemoryIds") or []
+    if not ids:
+        return "ok", "本包没有注入记忆"
+    lines = receipt_text.splitlines()
+    absent: List[str] = []
+    lazy: List[str] = []
+    for card_id in ids:
+        where = next((i for i, line in enumerate(lines) if card_id in line), None)
+        if where is None:
+            absent.append(card_id)
+            continue
+        # 命中行连同下一行要有落实的凭据：文件路径，或写明“不适用”的理由；只写“已阅读”不算。
+        context = "\n".join(lines[where : where + 2]).replace(card_id, "")
+        if "/" not in context and "\\" not in context and "不适用" not in context:
+            lazy.append(card_id)
+    if absent:
+        return "fail", f"注入的记忆没有在回执里逐条落实：{'、'.join(absent)}"
+    if lazy:
+        return "fail", f"这些记忆没有给出落点（文件路径）或不适用的理由：{'、'.join(lazy)}"
+    return "ok", f"注入的 {len(ids)} 条记忆逐条落实"
+
+
+def _check_review(meta: Dict[str, Any]) -> Tuple[str, str]:
+    if meta.get("role") != "challenger":
+        return "ok", "非复核包，不查盲审声明"
+    executor = str(meta.get("executor") or "").strip()
+    mode = str(meta.get("reviewMode") or "").strip()
+    if not executor:
+        return "fail", "复核包（challenger）必须声明实际执行者：创建时用 --executor 写明，退修重派也要写"
+    if mode not in REVIEW_MODES:
+        return "fail", f"复核包必须声明评审方式 --review-mode {REVIEW_MODES[0]} 或 {REVIEW_MODES[1]}（独立上下文或异构执行器）"
+    return "ok", f"盲审声明齐全：执行者 {executor}（{mode}）"
+
+
+def inbox_path(ws: Path) -> Path:
+    return ws / INBOX_FILE
+
+
+def load_inbox(ws: Path) -> List[Dict[str, Any]]:
+    path = inbox_path(ws)
+    out: List[Dict[str, Any]] = []
+    if not path.is_file():
+        return out
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and rec.get("cid"):
+            out.append(rec)
+    return out
+
+
+def _fingerprint(text: str) -> str:
+    normalized = re.sub(r"\s+", "", text)
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+
+
+def _extract_candidates(receipt_text: str) -> List[str]:
+    """回执“新发现的坑与候选决策”小节里以 - 开头的条目。"""
+    lines = receipt_text.splitlines()
+    start = next((i for i, line in enumerate(lines) if line.strip() == RECEIPT_SECTIONS[4]), None)
+    if start is None:
+        return []
+    out: List[str] = []
+    for line in lines[start + 1 :]:
+        if line.strip().startswith("## "):
+            break
+        item = line.strip()
+        if item.startswith("- ") and len(item) > 4:
+            out.append(item[2:].strip())
+    return out
+
+
+def _append_candidates(ws: Path, pkg_id: str, items: List[str]) -> int:
+    existing = load_inbox(ws)
+    seen_fps = {e.get("fingerprint") for e in existing}
+    nums = [int(m.group(1)) for e in existing for m in [re.search(r"cand-(\d+)", str(e.get("cid") or ""))] if m]
+    next_no = max(nums, default=0) + 1
+    n = 0
+    lines: List[str] = []
+    for text in items:
+        fp = _fingerprint(text)
+        if fp in seen_fps:
+            continue
+        seen_fps.add(fp)
+        lines.append(
+            json.dumps(
+                {"cid": f"cand-{next_no:03d}", "fingerprint": fp, "pkg": pkg_id, "status": "pending", "text": text},
+                ensure_ascii=False,
+            )
+        )
+        next_no += 1
+        n += 1
+    if lines:
+        path = inbox_path(ws)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines) + "\n")
+    return n
+
+
+def check_pkg(ws: Path, pkg_id: str, *, receipt_override: str = "") -> Dict[str, Any]:
+    """收件硬核查：越界、回执、记忆核销、盲审声明、候选入池。全过后包状态转 checked。"""
+    meta = load_meta(ws, pkg_id)
+    require_status(meta, ("dispatched", "rejected", "checked"), "pkg check")
+    checks: List[Dict[str, str]] = []
+
+    status, detail = _check_changes(ws, meta)
+    checks.append({"name": "changes", "status": status, "detail": detail})
+
+    status, detail, receipt_text = _check_receipt(ws, meta, receipt_override)
+    checks.append({"name": "receipt", "status": status, "detail": detail})
+
+    status, detail = _check_memory_lines(meta, receipt_text)
+    checks.append({"name": "memory", "status": status, "detail": detail})
+
+    status, detail = _check_review(meta)
+    checks.append({"name": "review", "status": status, "detail": detail})
+
+    ok = all(c["status"] == "ok" for c in checks)
+    candidates = 0
+    if ok:
+        candidates = _append_candidates(ws, pkg_id, _extract_candidates(receipt_text))
+        checks.append({"name": "candidates", "status": "ok", "detail": f"候选入池 {candidates} 条（.lwk/inbox.jsonl）"})
+        if meta.get("status") != "accepted":
+            meta["status"] = "checked"
+            save_meta(ws, pkg_id, meta, "pkg check 通过：转 checked" + (f"，候选入池 {candidates} 条" if candidates else ""))
+    return {"pkg": pkg_id, "ok": ok, "checks": checks, "candidates": candidates}
+
+
+# ───────────────────────── 裁定与生命周期 ─────────────────────────
+
+
+def clear_active_if(ws: Path, pkg_id: str) -> bool:
+    path = ws / ACTIVE_FILE
+    try:
+        if path.exists() and path.read_text(encoding="utf-8").strip() == pkg_id:
+            path.unlink()
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def accept_pkg(ws: Path, pkg_id: str) -> Dict[str, Any]:
+    meta = load_meta(ws, pkg_id)
+    require_status(meta, ("checked",), "accept")
+    meta["status"] = "accepted"
+    save_meta(ws, pkg_id, meta, "accept：收件")
+    cleared = clear_active_if(ws, pkg_id)
+    return {"id": pkg_id, "status": "accepted", "activeCleared": cleared}
+
+
+def reject_pkg(ws: Path, pkg_id: str, reason: str) -> Dict[str, Any]:
+    meta = load_meta(ws, pkg_id)
+    require_status(meta, ("checked", "dispatched", "rejected"), "reject")
+    if not reason.strip():
+        raise PkgError("退修要写明退修点：--reason")
+    meta["status"] = "dispatched"
+    save_meta(ws, pkg_id, meta, f"reject：{reason.strip()}")
+    return {"id": pkg_id, "status": "dispatched", "reason": reason.strip()}
+
+
+def abandon_pkg(ws: Path, pkg_id: str, reason: str) -> Dict[str, Any]:
+    meta = load_meta(ws, pkg_id)
+    require_status(meta, ("dispatched", "rejected", "checked", "superseded"), "abandon")
+    if not reason.strip():
+        raise PkgError("放弃要写明原因：--reason")
+    meta["status"] = "abandoned"
+    save_meta(ws, pkg_id, meta, f"abandon：{reason.strip()}")
+    clear_active_if(ws, pkg_id)
+    return {"id": pkg_id, "status": "abandoned"}
+
+
+def supersede_pkg(ws: Path, old_id: str, new_id: str) -> Dict[str, Any]:
+    new_meta = load_meta(ws, new_id)
+    meta = load_meta(ws, old_id)
+    require_status(meta, ("dispatched", "rejected", "checked", "abandoned"), "supersede")
+    meta["status"] = "superseded"
+    save_meta(ws, old_id, meta, f"supersede：被 {new_id} 取代")
+    save_meta(ws, new_id, new_meta, f"取代 {old_id}")
+    return {"old": old_id, "new": new_id}
+
+
+# ───────────────────────── 候选池裁定 ─────────────────────────
+
+
+def adopt_candidate(ws: Path, cid: str, *, kind: str = "pitfall", force: bool = False) -> Dict[str, Any]:
+    entry = next((e for e in inbox_entries(ws) if e.get("cid") == cid), None)
+    if entry is None:
+        raise PkgError(f"候选 {cid} 不存在（lwk inbox list 看编号）")
+    if entry.get("status") != "pending":
+        raise PkgError(f"候选 {cid} 已裁定（{entry.get('status')}），不再重复处理")
+    if kind not in ("pitfall", "decision"):
+        raise PkgError("kind 只能是 pitfall 或 decision")
+    text = str(entry.get("text") or "").strip()
+    card = add_card(
+        ws,
+        kind=kind,
+        title=text[:60],
+        source=f"回执 {entry.get('pkg')}",
+        body=f"{text}\n\n来源：包 {entry.get('pkg')} 的回执候选。",
+        force=force,
+    )
+    _set_candidate(ws, cid, "adopted", f"入库 {card.id}")
+    return {"cid": cid, "card": card.id, "title": card.title}
+
+
+def dismiss_candidate(ws: Path, cid: str, reason: str) -> Dict[str, Any]:
+    if not reason.strip():
+        raise PkgError("不采纳要写明理由：--reason")
+    entry = next((e for e in inbox_entries(ws) if e.get("cid") == cid), None)
+    if entry is None:
+        raise PkgError(f"候选 {cid} 不存在")
+    if entry.get("status") != "pending":
+        raise PkgError(f"候选 {cid} 已裁定（{entry.get('status')}），不再重复处理")
+    _set_candidate(ws, cid, "dismissed", reason.strip())
+    return {"cid": cid, "status": "dismissed"}
+
+
+def _set_candidate(ws: Path, cid: str, status: str, note: str) -> None:
+    """候选池只追加：裁定不改原行，追加一条裁定记录。读的时候同 cid 取最后一条。"""
+    entry = next(e for e in load_inbox(ws) if e.get("cid") == cid)
+    with inbox_path(ws).open("a", encoding="utf-8", newline="\n") as f:
+        f.write(
+            json.dumps(
+                dict(entry, status=status, note=note, decidedAt=now_iso()),
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+
+
+def inbox_entries(ws: Path) -> List[Dict[str, Any]]:
+    """候选池的最新状态：同 cid 只留最后一条裁定。"""
+    latest: Dict[str, Dict[str, Any]] = {}
+    order: List[str] = []
+    for e in load_inbox(ws):
+        cid = e["cid"]
+        if cid not in latest:
+            order.append(cid)
+        latest[cid] = e
+    return [latest[cid] for cid in order]
+
+
+# ───────────────────────── 看板 ─────────────────────────
+
+
+def status_summary(ws: Path) -> Dict[str, Any]:
+    from .memory import review as memory_review
+
+    pkgs = list_pkgs(ws)
+    counts = {s: sum(1 for p in pkgs if p.get("status") == s) for s in PKG_STATUSES}
+    entries = inbox_entries(ws)
+    mem_rep = memory_review(ws)
+    return {
+        "workspace": norm_posix(ws),
+        "pkgs": {"total": len(pkgs), "counts": counts},
+        "activePkg": active_pkg_id(ws),
+        "inbox": {
+            "total": len(entries),
+            "pending": sum(1 for e in entries if e.get("status") == "pending"),
+            "adopted": sum(1 for e in entries if e.get("status") == "adopted"),
+            "dismissed": sum(1 for e in entries if e.get("status") == "dismissed"),
+        },
+        "memory": {
+            "counts": mem_rep["counts"],
+            "duplicates": len(mem_rep["duplicates"]),
+            "todo": bool(
+                mem_rep["stale"] or mem_rep["harden"] or mem_rep["duplicates"] or mem_rep["unscoped"] or mem_rep["problems"]
+            ),
+        },
+    }
