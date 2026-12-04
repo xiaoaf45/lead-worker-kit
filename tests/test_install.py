@@ -122,6 +122,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("python -X utf8 lwk_v2/bin/lwk.py doctor", agents)
         self.assertIn("发现套件问题就修，不要绕", agents, "托管段写明 Lead 要就地修复套件")
         self.assertIn("git -C lwk_v2 switch v2 && git -C lwk_v2 pull --ff-only", agents)
+        self.assertIn("推送前先经用户确认", agents, "推送套件分支前要先经用户确认")
         self.assertNotIn("只读", agents[agents.index(AGENTS_BEGIN):], "托管段不再把套件写成只读")
 
         rendered = "".join((self.ws / f).read_text(encoding="utf-8") for f in MANAGED_FILES if f.endswith((".md", ".json")))

@@ -442,8 +442,8 @@ def doctor_workspace(ws: Path) -> Dict[str, Any]:
                 add(
                     "kit:remote",
                     "warn",
-                    f"{kit_dir} 有 {unpushed} 个提交未推送：git -C {kit_dir} push origin {kit_ref}。"
-                    "工作区指针指向远端没有的提交时，别人克隆不了",
+                    f"{kit_dir} 有 {unpushed} 个提交未推送：经用户确认后执行 git -C {kit_dir} push origin {kit_ref}。"
+                    "工作区推送之前，套件的提交必须先在远端上",
                 )
             elif behind:
                 add(
