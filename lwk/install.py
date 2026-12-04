@@ -470,7 +470,13 @@ def doctor_workspace(ws: Path) -> Dict[str, Any]:
             add("assets", "ok", "必备文件均已入库")
 
     if profile in PROFILES:
-        missing = [d for d in PROFILES[profile]["dirs"] if not (ws / d).is_dir()]
+        # 被忽略的目录（如 tmp）不入库，清空或删除是正常操作，不当作缺失。
+        expected = [
+            d
+            for d in PROFILES[profile]["dirs"]
+            if not runtime_violation(d + "/") and not base_violation(d + "/")
+        ]
+        missing = [d for d in expected if not (ws / d).is_dir()]
         if missing:
             add("skeleton", "warn", f"缺少目录：{', '.join(missing)}（运行 lwk sync 重建）")
         else:

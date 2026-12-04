@@ -274,6 +274,15 @@ class WorkspaceTests(unittest.TestCase):
             init_workspace(target)
         self.assertFalse(target.exists(), "失败时不应留下半成品目录")
 
+    def test_missing_ignored_dir_is_not_a_skeleton_gap(self):
+        """tmp 是被忽略的临时目录，清掉之后 doctor 不应报目录缺失。"""
+        shutil.rmtree(self.ws / "tmp")
+        shutil.rmtree(self.ws / "doc")
+        by = {c["name"]: c for c in doctor_workspace(self.ws)["checks"]}
+        self.assertEqual(by["skeleton"]["status"], "warn")
+        self.assertIn("doc", by["skeleton"]["detail"])
+        self.assertNotIn("tmp", by["skeleton"]["detail"])
+
     def test_v1_workspace_is_refused(self):
         """带其他版本配置的工作区，v2 的 sync 与 init 都拒绝改动，doctor 报失败。"""
         old = self.base / "旧工作区"
