@@ -520,17 +520,17 @@ def doctor_workspace(ws: Path) -> Dict[str, Any]:
     summary = "、".join(
         f"{label} {n}" for n, label in ((sum(1 for c in active if c.kind == k), KINDS[k]) for k in KINDS) if n
     )
+    state = f"{len(cards)} 张卡片，生效 {len(active)}" + (f"（{summary}）" if summary else "")
     if fails:
         add("memory", "fail", f"{len(fails)} 处问题：{'；'.join(f'{p.card_id} {p.message}' for p in fails[:3])}")
     elif warns:
         add(
             "memory",
             "warn",
-            f"{len(cards)} 张卡片（{summary}）；{len(warns)} 处提醒："
-            f"{'；'.join(f'{p.card_id} {p.message}' for p in warns[:2])}",
+            f"{state}；{len(warns)} 处提醒：" + "；".join(f"{p.card_id} {p.message}" for p in warns[:2]),
         )
     elif cards:
-        add("memory", "ok", f"{len(cards)} 张卡片（{summary}）")
+        add("memory", "ok", state)
     else:
         add("memory", "ok", "还没有卡片：做出决定或踩坑时用 lwk memory add 写一张")
 

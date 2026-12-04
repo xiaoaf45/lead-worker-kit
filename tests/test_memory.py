@@ -258,7 +258,11 @@ class MemoryTests(unittest.TestCase):
 
         self.ok("edit", "PIT-001", "--body", BODY)
         check = self.memory_check()
-        self.assertEqual((check["status"], check["detail"]), ("ok", "1 张卡片（坑卡 1）"))
+        self.assertEqual((check["status"], check["detail"]), ("ok", "1 张卡片，生效 1（坑卡 1）"))
+
+        self.add("pitfall", "另一张坑", "--body", BODY)
+        self.ok("retire", "PIT-002")
+        self.assertEqual(self.memory_check()["detail"], "2 张卡片，生效 1（坑卡 1）", "总数与生效数分开写，加得上")
 
         (self.card_dir() / "PIT-002.md").write_text("没有 front matter\n", encoding="utf-8")
         check = self.memory_check()
