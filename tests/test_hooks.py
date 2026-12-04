@@ -20,6 +20,7 @@ KIT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT_ROOT))
 
 import lwk.hooks as hooks  # noqa: E402
+from lwk import cli  # noqa: E402
 from lwk.adapters import CanonicalHookEvent  # noqa: E402
 
 GIT_IDENTITY = ("-c", "user.name=lwk-test", "-c", "user.email=lwk-test@example.invalid")
@@ -337,6 +338,48 @@ class EndToEndTests(HookTestBase):
         data = json.loads(out)
         self.assertEqual(data["workspace"], str(self.ws).replace("\\", "/"))
         self.assertFalse(data["allow"], "相对路径按显式工作区解析")
+
+
+class CliHookTests(HookTestBase):
+    """`lwk hook` 命令行：文件与标准输入两种喂法、退出码、干跑。"""
+
+    def cli(self, *args: str, stdin_text: str = ""):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err), patch("sys.stdin", StringIO(stdin_text)):
+            code = cli.main(list(args))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_hook_command_reads_file_and_stdin(self):
+        self.make_pkg()
+        self.write(".lwk/cache/active_pkg", PKG)
+        inp = self.write("input.json", json.dumps({"cwd": str(self.ws), "target_paths": ["src/b.py"]}))
+        code, out, err = self.cli("hook", "generic", "pre-write", "--workspace", str(self.ws), "--input-file", str(inp))
+        self.assertEqual((code, json.loads(out)["allow"]), (2, False))
+        self.assertIn("拦截", err)
+
+        raw = json.dumps({"cwd": str(self.ws), "tool_name": "Write", "tool_input": {"file_path": str(self.ws / "src" / "b.py")}})
+        code, out, err = self.cli("hook", "claude-code", "PreToolUse", "--workspace", str(self.ws), stdin_text=raw)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_hook_dry_run_exits_zero(self):
+        self.make_pkg()
+        self.write(".lwk/cache/active_pkg", PKG)
+        inp = self.write("input.json", json.dumps({"cwd": str(self.ws), "target_paths": ["src/b.py"]}))
+        code, out, err = self.cli(
+            "hook", "generic", "pre-write", "--workspace", str(self.ws), "--input-file", str(inp), "--dry-run"
+        )
+        data = json.loads(out)
+        self.assertEqual((code, data["allow"], data["workspace"]), (0, False, str(self.ws).replace("\\", "/")), "干跑只诊断，退出码 0")
+
+    def test_hook_non_lwk_directory_is_silent(self):
+        plain = Path(self._tmp.name) / "普通"
+        plain.mkdir()
+        code, out, err = self.cli("hook", "antigravity", "PreToolUse", "--workspace", str(plain), stdin_text="{}")
+        self.assertEqual((code, out), (0, ""))
 
 
 if __name__ == "__main__":

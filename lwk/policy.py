@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import fnmatch
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 AGENTS_BEGIN = "<!-- lwk:begin -->"
 AGENTS_END = "<!-- lwk:end -->"
@@ -19,6 +19,7 @@ DEFAULT_KIT_REF = "v2"
 DEFAULT_KIT_NAME = "lwk_v2"
 DEFAULT_PROFILE = "generic"
 INSTALL_MODES = ("submodule", "global")  # 套件的安装方式：作为工作区的子模块，或全局安装的 lwk 命令
+DEFAULT_HARNESSES = ("claude-code", "generic")  # 旧配置没写 harnesses 时的兼容默认：保持生成 CLAUDE.md 与技能链接
 
 # 工作区仓库必须入库的 LWK 相关文件（相对工作区根）。
 REQUIRED_ASSETS = (
@@ -67,6 +68,8 @@ KIT_OWNED: Tuple[str, ...] = (
     ".lwk/config.json",
     ".lwk/memory/**",
     ".agents/skills/lwk-dispatch/**",
+    ".agents/hooks.json",
+    ".claude/hooks.lwk.json",
 )
 
 
@@ -149,3 +152,23 @@ def install_mode(cfg: Dict[str, Any]) -> str:
         return mode
     kit = cfg.get("kit")
     return "submodule" if isinstance(kit, dict) and kit.get("submodule") else "global"
+
+
+def harnesses(cfg: Dict[str, Any]) -> List[str]:
+    """启用的宿主列表。没写（旧配置）时按兼容默认：claude-code 与 generic，保持原有生成行为。"""
+    value = cfg.get("harnesses")
+    names = [str(h).strip() for h in value if str(h).strip()] if isinstance(value, list) else []
+    return names or list(DEFAULT_HARNESSES)
+
+
+def hooks_enabled(cfg: Dict[str, Any]) -> bool:
+    """是否生成宿主 hook 配置。旧配置没写时按 false：只有显式启用才往工作区装 hook。"""
+    return bool(cfg.get("hooksEnabled"))
+
+
+def required_assets(cfg: Dict[str, Any]) -> Tuple[str, ...]:
+    """必备文件按宿主列表计算：CLAUDE.md 只在启用 claude-code 时必备。"""
+    assets = [a for a in REQUIRED_ASSETS if a != "CLAUDE.md"]
+    if "claude-code" in harnesses(cfg):
+        assets.insert(1, "CLAUDE.md")
+    return tuple(assets)

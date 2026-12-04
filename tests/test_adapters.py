@@ -10,11 +10,14 @@ import re
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 
 KIT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT_ROOT))
 
+from lwk import cli  # noqa: E402
 import lwk.adapters as adapters  # noqa: E402
 from lwk.adapters import (  # noqa: E402
     ADAPTERS,
@@ -296,6 +299,60 @@ class ClaudeCodeProtocolTests(AdapterTestBase):
         (self.ws / REFERENCE_FILE).unlink()
         self.install(self.c)
         self.assertEqual(self.c.removed_hook_files(self.ws), {REFERENCE_FILE: None, SETTINGS_FILE: None}, "设置文件里只剩 LWK 的条目：整个文件删掉")
+
+
+class AdapterCliTests(AdapterTestBase):
+    def setUp(self):
+        super().setUp()
+        (self.ws / ".lwk").mkdir()
+        (self.ws / ".lwk" / "config.json").write_text(
+            json.dumps({"schemaVersion": 2, "workspace": "x", "profile": "generic"}), encoding="utf-8"
+        )
+
+    def cli(self, *args: str):
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["--workspace", str(self.ws), *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def read_cfg(self) -> dict:
+        return json.loads((self.ws / ".lwk" / "config.json").read_text(encoding="utf-8"))
+
+    def test_list_defaults_and_show_guide(self):
+        code, out, _ = self.cli("adapter", "list", "--json")
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["enabled"], ["claude-code", "generic"], "旧配置没写 harnesses：按兼容默认显示")
+        self.assertEqual(data["detected"], ["generic"])
+        code, out, _ = self.cli("adapter", "list")
+        self.assertIn("claude-code  Claude Code  [启用]", out)
+        self.assertIn("antigravity  Antigravity  [未启用]", out)
+        code, out, _ = self.cli("adapter", "show", "antigravity")
+        self.assertIn("invoke_subagent", out)
+        self.assertIn("盲审", out)
+        code, out, _ = self.cli("adapter", "show", "claude-code", "--json")
+        data = json.loads(out)
+        self.assertEqual(data["name"], "claude-code")
+        self.assertIn("worktree", data["guide"])
+
+    def test_enable_disable_update_config_and_keep_defaults(self):
+        code, out, _ = self.cli("adapter", "enable", "antigravity")
+        self.assertIn("已启用 antigravity", out)
+        self.assertEqual(self.read_cfg()["harnesses"], ["claude-code", "generic", "antigravity"], "从生效列表出发，兼容默认不丢")
+        self.cli("adapter", "enable", "antigravity")  # 重复启用幂等
+        self.assertEqual(self.read_cfg()["harnesses"], ["claude-code", "generic", "antigravity"])
+        code, out, _ = self.cli("adapter", "disable", "claude-code")
+        self.assertIn("已停用 claude-code", out)
+        self.assertEqual(self.read_cfg()["harnesses"], ["generic", "antigravity"])
+        code, out, _ = self.cli("adapter", "disable", "claude-code")  # 重复停用幂等
+        self.assertEqual(code, 0)
+        code, _, _ = self.cli("adapter", "enable", "no-such-host")
+        self.assertEqual(code, 1)
+
+    def test_disable_all_is_refused(self):
+        self.cli("adapter", "disable", "claude-code")
+        code, _, _ = self.cli("adapter", "disable", "generic")
+        self.assertEqual(code, 1, "至少保留一个宿主")
 
 
 class GenericAdapterTests(AdapterTestBase):

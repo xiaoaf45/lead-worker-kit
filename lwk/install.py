@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import KIT_ROOT, norm_posix
+from .adapters import get_adapter, list_adapters
 from .files import write_text, write_text_keep_style
 from .memory import KINDS, Problem, load_cards, validate
 from .policy import (
@@ -36,10 +37,12 @@ from .policy import (
     GITIGNORE_BEGIN,
     GITIGNORE_END,
     PROFILES,
-    REQUIRED_ASSETS,
     base_violation,
     gitattributes_scoped_text,
     gitignore_base_text,
+    harnesses,
+    hooks_enabled,
+    required_assets,
     runtime_violation,
 )
 from .render import SKILL, managed_blocks, render, workspace_context
@@ -212,6 +215,17 @@ def _write_config(ws: Path, *, name: str, profile: str, kit_name: str, kit_ref: 
     return load_config(ws)
 
 
+def update_config(ws: Path, *, harness_list: Optional[List[str]] = None, hooks_on: Optional[bool] = None) -> Dict[str, Any]:
+    """改工作区配置里的扩展字段（harnesses、hooksEnabled），其余键原样保留。"""
+    cfg = load_config(ws)
+    if harness_list is not None:
+        cfg["harnesses"] = list(harness_list)
+    if hooks_on is not None:
+        cfg["hooksEnabled"] = bool(hooks_on)
+    write_text(config_path(ws), json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+    return cfg
+
+
 # ───────────────────────── init 与 sync ─────────────────────────
 
 
@@ -241,7 +255,9 @@ def sync_workspace(ws: Path) -> SyncResult:
 
     ctx = workspace_context(cfg)
     blocks = managed_blocks(ctx)
+    enabled = harnesses(cfg)
     changed: List[str] = []
+    link = "kept"
 
     def mark(name: str) -> None:
         """同一文件在一次同步里只记一次。"""
@@ -270,11 +286,12 @@ def sync_workspace(ws: Path) -> SyncResult:
     if new != text and write_text_keep_style(agents, new):
         mark("AGENTS.md")
 
-    claude = ws / "CLAUDE.md"
-    text = claude.read_text(encoding="utf-8") if claude.exists() else ""
-    new = replace_block(text, AGENTS_BEGIN, AGENTS_END, blocks["claude_md"])
-    if new != text and write_text_keep_style(claude, new):
-        mark("CLAUDE.md")
+    if "claude-code" in enabled:
+        claude = ws / "CLAUDE.md"
+        text = claude.read_text(encoding="utf-8") if claude.exists() else ""
+        new = replace_block(text, AGENTS_BEGIN, AGENTS_END, blocks["claude_md"])
+        if new != text and write_text_keep_style(claude, new):
+            mark("CLAUDE.md")
 
     gi = ws / ".gitignore"
     text = gi.read_text(encoding="utf-8") if gi.exists() else gitignore_base_text()
@@ -288,7 +305,28 @@ def sync_workspace(ws: Path) -> SyncResult:
     if write_text(ws / SKILL_PATH, blocks["skill"]):
         mark(SKILL_PATH)
 
-    return SyncResult(changed, ensure_skills_link(ws))
+    if "claude-code" in enabled:
+        link = ensure_skills_link(ws)
+
+    # 宿主 hook 配置：显式启用才生成；未启用或宿主不在启用列表的，清掉 LWK 自己的条目，用户内容不动。
+    # 设置文件与用户共用且常用 CRLF 保存：沿用原有换行风格，不做行尾漂移。
+    for adapter in list_adapters():
+        name = adapter.capabilities.name
+        if hooks_enabled(cfg) and name in enabled and adapter.capabilities.supports_hooks:
+            for rel, text in adapter.hook_config_files(ws, ctx["cli"]).items():
+                if write_text_keep_style(ws / rel, text):
+                    mark(rel)
+        else:
+            for rel, content in adapter.removed_hook_files(ws).items():
+                path = ws / rel
+                if content is None:
+                    if path.exists():
+                        path.unlink()
+                        mark(rel)
+                elif write_text_keep_style(path, content):
+                    mark(rel)
+
+    return SyncResult(changed, link)
 
 
 def init_workspace(
@@ -446,6 +484,7 @@ def doctor_workspace(ws: Path) -> Dict[str, Any]:
 
     ctx = workspace_context(cfg)
     blocks = managed_blocks(ctx)
+    enabled = harnesses(cfg)
 
     agents = ws / "AGENTS.md"
     if not agents.exists():
@@ -459,16 +498,17 @@ def doctor_workspace(ws: Path) -> Dict[str, Any]:
             same = current == blocks["agents_section"].strip()
             add("agents", "ok" if same else "warn", "LWK 托管段与套件一致" if same else "LWK 托管段与套件不一致：运行 lwk sync")
 
-    claude = ws / "CLAUDE.md"
-    if not claude.exists():
-        add("claude_md", "warn", "缺少 CLAUDE.md：运行 lwk sync")
-    else:
-        try:
-            current = extract_block(claude.read_text(encoding="utf-8"), AGENTS_BEGIN, AGENTS_END)
-        except ValueError as exc:
-            add("claude_md", "fail", str(exc))
+    if "claude-code" in enabled:
+        claude = ws / "CLAUDE.md"
+        if not claude.exists():
+            add("claude_md", "warn", "缺少 CLAUDE.md：运行 lwk sync")
         else:
-            add("claude_md", "ok" if current == blocks["claude_md"].strip() else "warn", "" if current == blocks["claude_md"].strip() else "与套件不一致：运行 lwk sync")
+            try:
+                current = extract_block(claude.read_text(encoding="utf-8"), AGENTS_BEGIN, AGENTS_END)
+            except ValueError as exc:
+                add("claude_md", "fail", str(exc))
+            else:
+                add("claude_md", "ok" if current == blocks["claude_md"].strip() else "warn", "" if current == blocks["claude_md"].strip() else "与套件不一致：运行 lwk sync")
 
     gi = ws / ".gitignore"
     if not gi.exists():
@@ -488,16 +528,48 @@ def doctor_workspace(ws: Path) -> Dict[str, Any]:
         same = skill.read_text(encoding="utf-8") == blocks["skill"]
         add("skill", "ok" if same else "warn", "" if same else "lwk-dispatch 技能与套件不一致：运行 lwk sync")
 
-    link = ws / ".claude" / "skills"
-    if _is_link_like(link):
-        if _same_dir(link, ws / ".agents" / "skills"):
-            add("skills_link", "ok", ".claude/skills 指向 .agents/skills")
+    if "claude-code" in enabled:
+        link = ws / ".claude" / "skills"
+        if _is_link_like(link):
+            if _same_dir(link, ws / ".agents" / "skills"):
+                add("skills_link", "ok", ".claude/skills 指向 .agents/skills")
+            else:
+                add("skills_link", "fail", ".claude/skills 是链接但不指向 .agents/skills")
+        elif link.exists():
+            add("skills_link", "fail", ".claude/skills 是普通目录；技能应只维护在 .agents/skills")
         else:
-            add("skills_link", "fail", ".claude/skills 是链接但不指向 .agents/skills")
-    elif link.exists():
-        add("skills_link", "fail", ".claude/skills 是普通目录；技能应只维护在 .agents/skills")
+            add("skills_link", "warn", "缺少 .claude/skills 链接：运行 lwk sync")
+
+    if hooks_enabled(cfg):
+        problems: List[str] = []
+        failed = False
+        for adapter in list_adapters():
+            name = adapter.capabilities.name
+            if name in enabled and adapter.capabilities.supports_hooks:
+                try:
+                    adapter.hook_config_files(ws, ctx["cli"])  # 与用户共用的文件读不出时在这里报失败
+                except ValueError as exc:
+                    add("hooks", "fail", str(exc))
+                    failed = True
+                    break
+                problem = adapter.hook_entries_ok(ws, ctx["cli"])
+                if problem:
+                    problems.append(problem)
+            else:
+                leftovers = sorted(adapter.removed_hook_files(ws))
+                if leftovers:
+                    problems.append(f"{'、'.join(leftovers)} 里还有 LWK 的 hook 条目（{name} 未启用）：运行 lwk sync 清理")
+        if not failed:
+            if problems:
+                add("hooks", "warn", "；".join(problems))
+            else:
+                add("hooks", "ok", "宿主 hook 配置与套件一致（" + "、".join(enabled) + "）")
     else:
-        add("skills_link", "warn", "缺少 .claude/skills 链接：运行 lwk sync")
+        leftovers = sorted(rel for adapter in list_adapters() for rel in adapter.removed_hook_files(ws))
+        if leftovers:
+            add("hooks", "warn", f"LWK 的 hook 条目还在（hooksEnabled 未启用）：{'、'.join(leftovers)}。运行 lwk sync 清理")
+        else:
+            add("hooks", "ok", "未启用宿主 hook（config 的 hooksEnabled）")
 
     if is_repo:
         bad = [f for f in sorted(tracked) if runtime_violation(f)]
@@ -512,8 +584,8 @@ def doctor_workspace(ws: Path) -> Dict[str, Any]:
         else:
             add("policy:temp", "ok", "没有临时或缓存文件被跟踪")
 
-        missing = [a for a in REQUIRED_ASSETS if not (ws / a).exists()]
-        untracked = [a for a in REQUIRED_ASSETS if (ws / a).exists() and norm_posix(a) not in tracked]
+        missing = [a for a in required_assets(cfg) if not (ws / a).exists()]
+        untracked = [a for a in required_assets(cfg) if (ws / a).exists() and norm_posix(a) not in tracked]
         if missing:
             add("assets", "fail", f"缺少必备文件：{', '.join(missing)}")
         elif untracked:

@@ -39,13 +39,24 @@ def _is_lwk(entry: Any) -> bool:
 
 
 def _merge_hooks(existing: Any, wanted: Dict[str, Any]) -> Dict[str, Any]:
-    """把 LWK 的条目换成 wanted 里的新条目，用户自己的条目原样保留。"""
+    """把 LWK 的条目换成 wanted 里的新条目，用户自己的条目原样保留、位置不动（原地替换，不产生顺序漂移）。"""
     hooks = dict(existing) if isinstance(existing, dict) else {}
     for event, entries in wanted.items():
         current = hooks.get(event)
         if current is not None and not isinstance(current, list):
             raise ValueError(f"{SETTINGS_FILE} 的 hooks.{event} 不是列表：LWK 不改动它，请手动处理")
-        hooks[event] = [e for e in current or [] if not _is_lwk(e)] + entries
+        out: list = []
+        inserted = False
+        for entry in current or []:
+            if _is_lwk(entry):
+                if not inserted:
+                    out.extend(entries)  # 第一条 LWK 条目的位置上放全套新条目，多余的旧条目丢弃
+                    inserted = True
+            else:
+                out.append(entry)
+        if not inserted:
+            out.extend(entries)
+        hooks[event] = out
     return hooks
 
 
@@ -119,6 +130,21 @@ class ClaudeCodeAdapter(HarnessAdapter):
         if text is None:
             raise ValueError(problem)
         return {SETTINGS_FILE: text, REFERENCE_FILE: json_text({"hooks": entries})}
+
+    def hook_entries_ok(self, ws: Path, cli_cmd: str) -> Optional[str]:
+        """只比对 LWK 装的条目（命令里带 lwk hook claude-code 的）；用户自己的条目与其顺序不参与。"""
+        data = read_json_object(ws / SETTINGS_FILE)
+        if data is None:
+            return None  # 读不出或缺失由 hook_config_files 的调用方报错
+        hooks = data.get("hooks")
+        if not isinstance(hooks, dict):
+            return f"{SETTINGS_FILE} 缺少 LWK 的 hook 条目：运行 lwk sync"
+        for event, want_list in self._entries(cli_cmd).items():
+            current = hooks.get(event)
+            lwk_actual = [e for e in current if _is_lwk(e)] if isinstance(current, list) else []
+            if lwk_actual != want_list:
+                return f"{SETTINGS_FILE} 的 hooks.{event} 与套件不一致：运行 lwk sync"
+        return None
 
     def removed_hook_files(self, ws: Path) -> Dict[str, Optional[str]]:
         out: Dict[str, Optional[str]] = {}

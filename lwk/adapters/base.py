@@ -142,6 +142,20 @@ class HarnessAdapter(ABC):
         """停用后各文件应有的样子：{路径: 去掉 LWK 条目的内容}，值为 None 表示文件应删除。没有要撤的返回空字典。"""
         return {}
 
+    def hook_entries_ok(self, ws: Path, cli_cmd: str) -> Optional[str]:
+        """LWK 装的 hook 条目是否与套件一致。一致返回 None，否则返回问题说明（供 doctor 提醒）。
+
+        默认按整份文件比对（适配器自己拥有整份文件时够用）；与用户共用文件的适配器应重写，
+        只比对 LWK 自己的条目，用户的内容与它们的顺序不参与。
+        """
+        expected = self.hook_config_files(ws, cli_cmd)
+        for rel, want in expected.items():
+            path = ws / rel
+            actual = path.read_text(encoding="utf-8-sig") if path.is_file() else ""
+            if actual != want:
+                return f"{rel} 与套件不一致：运行 lwk sync"
+        return None
+
     def read_tool_call(self, data: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
         """stdin 里的工具调用：(工具名, 参数)。没有工具调用时返回空。"""
         return "", {}

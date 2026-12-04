@@ -55,26 +55,39 @@ class AntigravityAdapter(HarnessAdapter):
         args = call.get("args")
         return str(call.get("name") or ""), (args if isinstance(args, dict) else {})
 
-    def hook_config_files(self, ws: Path, cli_cmd: str) -> Dict[str, str]:
+    @staticmethod
+    def _group(cli_cmd: str) -> Dict[str, Any]:
+        """LWK 占用的 hook 组。SessionStart 与 Stop 是扁平列表，PreToolUse 用 matcher 加 hooks 数组。"""
         hook = f"{cli_cmd} hook antigravity"
+        return {
+            "SessionStart": [{"type": "command", "command": f"{hook} SessionStart"}],
+            "PreToolUse": [
+                {
+                    "matcher": TOOL_MATCHER,
+                    "hooks": [{"type": "command", "command": f"{hook} PreToolUse", "timeout": 10}],
+                }
+            ],
+            "Stop": [{"type": "command", "command": f"{hook} Stop", "timeout": 10}],
+        }
 
+    def hook_config_files(self, ws: Path, cli_cmd: str) -> Dict[str, str]:
         def merge(data: Dict[str, Any]) -> Dict[str, Any]:
-            data[GROUP] = {
-                "SessionStart": [{"type": "command", "command": f"{hook} SessionStart"}],
-                "PreToolUse": [
-                    {
-                        "matcher": TOOL_MATCHER,
-                        "hooks": [{"type": "command", "command": f"{hook} PreToolUse", "timeout": 10}],
-                    }
-                ],
-                "Stop": [{"type": "command", "command": f"{hook} Stop", "timeout": 10}],
-            }
+            data[GROUP] = self._group(cli_cmd)
             return data
 
         text, problem = merged_json(ws, HOOK_FILE, merge)
         if text is None:
             raise ValueError(problem)
         return {HOOK_FILE: text}
+
+    def hook_entries_ok(self, ws: Path, cli_cmd: str) -> Optional[str]:
+        """只比对 LWK 的组；文件里别的组（用户自己的）与整份文件的格式都不参与。"""
+        data = read_json_object(ws / HOOK_FILE)
+        if data is None:
+            return None  # 读不出或缺失由 hook_config_files 的调用方报错
+        if data.get(GROUP) != self._group(cli_cmd):
+            return f"{HOOK_FILE} 的 {GROUP} 组与套件不一致：运行 lwk sync"
+        return None
 
     def removed_hook_files(self, ws: Path) -> Dict[str, Optional[str]]:
         data = read_json_object(ws / HOOK_FILE)

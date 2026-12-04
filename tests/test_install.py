@@ -99,6 +99,12 @@ class WorkspaceTests(unittest.TestCase):
     def statuses(self):
         return {c["name"]: c["status"] for c in doctor_workspace(self.ws)["checks"]}
 
+    def write_config(self, cfg: dict) -> None:
+        (self.ws / ".lwk" / "config.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    def load_ws_config(self) -> dict:
+        return json.loads((self.ws / ".lwk" / "config.json").read_text(encoding="utf-8"))
+
     def check(self, name: str) -> Dict[str, str]:
         return next(c for c in doctor_workspace(self.ws)["checks"] if c["name"] == name)
 
@@ -560,6 +566,66 @@ class WorkspaceTests(unittest.TestCase):
             (self.ws / "CLAUDE.md").unlink()
             sync_workspace(self.ws)
             self.assertNotIn(b"\r\n", (self.ws / "CLAUDE.md").read_bytes(), "删掉后重建的文件用 LF")
+
+    def test_hooks_follow_config(self):
+        """宿主 hook 配置跟着 hooksEnabled 走：启用才生成，停用清掉 LWK 条目；与用户共用的设置文件只动 LWK 的条目。"""
+        self.assertEqual(self.check("hooks")["status"], "ok", "旧配置没写 hooksEnabled：视为未启用")
+        self.assertIn("未启用宿主 hook", self.check("hooks")["detail"])
+        self.assertEqual((self.ws / ".agents" / "hooks.json").exists(), False)
+
+        cfg = self.load_ws_config()
+        cfg["harnesses"] = ["claude-code", "antigravity"]
+        cfg["hooksEnabled"] = True
+        self.write_config(cfg)
+        res = sync_workspace(self.ws)
+        for rel in (".agents/hooks.json", ".claude/settings.json", ".claude/hooks.lwk.json"):
+            self.assertIn(rel, res.changed, rel)
+        self.assertEqual(self.check("hooks")["status"], "ok")
+        self.assertEqual(sync_workspace(self.ws).changed, [], "再同步一次无改动")
+
+        data = json.loads((self.ws / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        data["permissions"] = {"allow": ["Bash(git status)"]}
+        data["hooks"]["Stop"].append({"hooks": [{"type": "command", "command": "./mine.sh"}]})
+        (self.ws / ".claude" / "settings.json").write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(self.statuses()["hooks"], "ok", "用户加了条目后设置文件仍与套件一致（合并时保留用户条目）")
+        self.assertEqual(sync_workspace(self.ws).changed, [])
+
+        cfg["hooksEnabled"] = False
+        self.write_config(cfg)
+        res = sync_workspace(self.ws)
+        self.assertFalse((self.ws / ".claude" / "hooks.lwk.json").exists(), "停用后留底文件删除")
+        self.assertFalse((self.ws / ".agents" / "hooks.json").exists(), "停用后 hooks.json 里只剩 LWK 的组：整个文件删除")
+        data = json.loads((self.ws / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            data["hooks"]["Stop"],
+            [{"hooks": [{"type": "command", "command": "./mine.sh"}]}],
+            "设置文件里只删 LWK 的条目，用户自己的保留",
+        )
+        self.assertEqual(data["permissions"], {"allow": ["Bash(git status)"]})
+        self.assertEqual(self.check("hooks")["status"], "ok")
+
+    def test_stale_hook_entries_are_warned_when_disabled(self):
+        """hooksEnabled 关了但 LWK 条目还在（比如手改过配置）：doctor 提醒运行 sync 清理。"""
+        cfg = self.load_ws_config()
+        cfg["hooksEnabled"] = False
+        self.write_config(cfg)
+        (self.ws / ".agents" / "hooks.json").write_text(json.dumps({"lwk": {"Stop": []}}), encoding="utf-8")
+        st = self.statuses()
+        self.assertEqual(st["hooks"], "warn")
+        self.assertIn(".agents/hooks.json", self.check("hooks")["detail"])
+
+    def test_claude_code_disabled_skips_its_checks(self):
+        """没启用 claude-code 时不生成也不核对 CLAUDE.md 与技能链接，必备文件也不含它们。"""
+        cfg = self.load_ws_config()
+        cfg["harnesses"] = ["generic"]
+        self.write_config(cfg)
+        sync_workspace(self.ws)
+        st = self.statuses()
+        self.assertNotIn("claude_md", st)
+        self.assertNotIn("skills_link", st)
+        self.assertEqual(st["assets"], "warn", "夹具未提交，assets 的提醒与 CLAUDE.md 无关")
+        self.assertNotIn("CLAUDE.md", self.check("assets")["detail"], "必备文件清单不含 CLAUDE.md")
+        self.assertTrue((self.ws / "CLAUDE.md").exists(), "已生成的文件保留不动，由用户决定去留")
 
     def test_cli_follows_install_mode(self):
         """受管文件里的命令跟着安装方式走：全局安装是 lwk；子模块方式保留 python -X utf8 …，并提示 macOS／Linux 上写作 python3。"""
