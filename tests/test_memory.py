@@ -199,17 +199,143 @@ class MemoryTests(unittest.TestCase):
         self.assertIn("适用阶段 S3", rows[1]["reasons"])
 
         rows = mem.recall(self.ws, stage="S3", query=["链接"], origin="project")
-        self.assertEqual([r["id"] for r in rows], ["PIT-001"], "给了关键词：只留命中的")
+        self.assertEqual([r["id"] for r in rows], ["PRO-001", "PIT-001"], "给了关键词：生效的常驻协议必带，其余只留命中的")
+        self.assertEqual(rows[1]["reasons"], ["适用阶段 S3", "触发词：链接"])
+
+        rows = mem.recall(self.ws, stage="S3", query=["链接"], origin="project", include_protocols=False)
+        self.assertEqual([r["id"] for r in rows], ["PIT-001"], "不带常驻协议：只留命中的")
         self.assertEqual(rows[0]["reasons"], ["适用阶段 S3", "触发词：链接"])
 
         rows = mem.recall(self.ws, query=["子模块"], origin="project")
-        self.assertEqual([r["id"] for r in rows], ["PIT-001", "DEC-001"], "触发词命中排在标题命中前面")
-        self.assertEqual(rows[1]["reasons"], ["标题：子模块"])
+        self.assertEqual([r["id"] for r in rows], ["PRO-001", "PIT-001", "DEC-001"], "触发词命中排在标题命中前面")
+        self.assertEqual(rows[2]["reasons"], ["标题：子模块"])
+        rows = mem.recall(self.ws, query=["子模块"], origin="project", include_protocols=False)
+        self.assertEqual(([r["id"] for r in rows], rows[1]["reasons"]), (["PIT-001", "DEC-001"], ["标题：子模块"]))
 
     def test_recall_includes_global_cards_and_says_why(self):
         out = self.ok("recall", "--query", "轮询")
         self.assertIn("GPIT-001  坑卡（通用）", out)
         self.assertIn("触发词：轮询", out, "要说明为什么召回这张卡")
+
+    def test_recall_with_terms_always_carries_protocols(self):
+        """带关键词召回时，生效的常驻协议必被带上：不因没命中被过滤，不因条数上限被挤掉；只因必读带上的不记成关键词命中。"""
+        self.add("protocol", "改了技能当场提交", "--body", BODY)
+        self.add("pitfall", "克隆后技能链接是断的", "--keywords", "链接", "--body", BODY)
+
+        rows = mem.recall(self.ws, query=["链接"], origin="project", record=False)
+        self.assertEqual([r["id"] for r in rows], ["PRO-001", "PIT-001"], "常驻协议排最前，没命中关键词也带上")
+        self.assertEqual(rows[0]["reasons"], ["常驻协议（必读）"])
+
+        mem.recall(self.ws, query=["链接"], origin="project")
+        self.assertEqual(list(mem.load_usage(self.ws)), ["PIT-001"], "只因必读带上的协议不算关键词命中，不污染可转硬检查的天数")
+
+        out = self.ok("recall", "--query", "链接", "--origin", "project")
+        self.assertIn("PRO-001  常驻协议  改了技能当场提交", out)
+        self.assertIn("常驻协议（必读）", out)
+        out = self.ok("recall", "--query", "链接", "--origin", "project", "--no-protocols")
+        self.assertEqual(self.listed_ids(out), ["PIT-001"], "--no-protocols 不附带必读的常驻协议")
+
+        self.ok("edit", "PRO-001", "--keywords", "链接")  # 协议自己命中了关键词
+        rows = mem.recall(self.ws, query=["链接"], origin="project")
+        self.assertEqual(rows[0]["reasons"], ["触发词：链接", "常驻协议（必读）"])
+        self.assertEqual(sorted(mem.load_usage(self.ws)), ["PIT-001", "PRO-001"], "命中了关键词的协议照常记命中")
+
+        self.ok("edit", "PRO-001", "--stage", "S1")
+        rows = mem.recall(self.ws, stage="S3", query=["链接"], origin="project")
+        self.assertEqual([r["id"] for r in rows], ["PIT-001"], "协议不适用当前阶段时不带")
+
+        path = self.card_dir() / "PRO-001.md"
+        path.write_text(path.read_text(encoding="utf-8").replace("kind: protocol\n", "kind: protocol\nroles: builder\n"), encoding="utf-8")
+        self.assertEqual([r["id"] for r in mem.recall(self.ws, role="challenger", query=["链接"], origin="project")], ["PIT-001"], "协议不写给当前角色时不带")
+        self.assertEqual([r["id"] for r in mem.recall(self.ws, role="builder", query=["链接"], origin="project")], ["PRO-001", "PIT-001"])
+
+        for title in ("坑甲", "坑乙", "坑丙"):
+            self.add("pitfall", title, "--keywords", "链接", "--body", BODY)
+        rows = mem.recall(self.ws, query=["链接"], origin="project", limit=2, role="builder")
+        self.assertEqual([r["id"] for r in rows], ["PRO-001", "PIT-001", "PIT-002"], "条数上限只管命中的卡，挤不掉常驻协议")
+
+        # 协议自己命中了关键词：不带必读标记也照常作为命中返回
+        rows = mem.recall(self.ws, query=["链接"], origin="project", include_protocols=False)
+        self.assertEqual([r["id"] for r in rows[:2]], ["PRO-001", "PIT-001"])
+        self.assertNotIn("常驻协议（必读）", rows[0]["reasons"])
+        code, out, _ = self.run_cli("--json", "recall", "--query", "链接", "--origin", "project", "--no-protocols")
+        self.assertEqual(json.loads(out)["cards"][0]["id"], "PRO-001")
+
+    def test_short_ascii_terms_only_match_whole_words(self):
+        """查询词与触发词互相包含算命中，但纯 ASCII 的词要按整词对上：id 不命中 width，go 不命中 good，两个方向都不行。"""
+        self.add("pitfall", "布局宽度算错", "--keywords", "width, valid", "--body", BODY)
+        self.add("pitfall", "标识符重名", "--keywords", "id", "--body", BODY)
+        self.add("pitfall", "质量门禁", "--keywords", "good", "--body", BODY)
+        self.add("pitfall", "成本口径", "--keywords", "cost", "--body", BODY)
+        self.add("pitfall", "子模块指针", "--keywords", "子模块", "--body", BODY)
+        self.assertEqual([r["id"] for r in mem.recall(self.ws, origin="project")], ["PIT-001", "PIT-002", "PIT-003", "PIT-004", "PIT-005"])
+
+        def hits(*terms: str) -> list:
+            return [r["id"] for r in mem.recall(self.ws, query=list(terms), origin="project")]
+
+        self.assertEqual(hits("id"), ["PIT-002"], "id 不再命中 width、valid，只对上写着 id 的卡")
+        self.assertEqual(hits("width"), ["PIT-001"], "写着 id 的卡不因 width 包含 id 被带出")
+        self.assertEqual(hits("go"), [], "go 不命中 good")
+        self.assertEqual(hits("wid"), [], "不足 3 个字符的 ASCII 词不含在别的词里")
+        self.assertEqual(hits("costs"), [], "够长的 ASCII 词也要按整词对上，cost 不对 costs")
+        self.assertEqual(hits("unit cost"), ["PIT-004"], "整词出现在查询词里就算：cost 对上 unit cost")
+        self.assertEqual(hits("子模"), ["PIT-005"], "中文没有词边界，互相包含就算：子模对上子模块")
+
+        cases = {
+            ("链接", "链接"): True,
+            ("git", "GIT"): True,
+            ("子模", "子模块"): True,
+            ("子模块", "子模块指针"): True,
+            ("unit cost", "cost"): True,
+            ("test", "unit-test"): True,
+            ("git", "中文git提交"): True,
+            ("git", "github"): False,
+            ("github", "git"): False,
+            ("id", "width"): False,
+            ("width", "id"): False,
+            ("go", "good"): False,
+            ("ab", "abc"): False,
+            ("坑", "踩坑"): False,
+            ("踩坑", "坑"): False,
+            ("", "x"): False,
+            ("x", ""): False,
+        }
+        for (term, keyword), expected in cases.items():
+            self.assertEqual(mem.keyword_matches(term, keyword), expected, f"{term!r} 对 {keyword!r}")
+
+    def test_recall_filters_by_role(self):
+        """卡片写了 roles 就只召回给这些角色；没写 roles 或含 * 的卡对全部角色适用。通用坑卡同样按 roles 过滤。"""
+        self.add("pitfall", "给所有人的坑", "--keywords", "链接", "--body", BODY)  # 没写 roles
+        self.add("protocol", "只给 builder 的协议", "--body", BODY)
+        path = self.card_dir() / "PRO-001.md"
+        path.write_text(path.read_text(encoding="utf-8").replace("kind: protocol\n", "kind: protocol\nroles: builder\n"), encoding="utf-8")
+
+        def ids(role=None, **kw) -> list:
+            return [r["id"] for r in mem.recall(self.ws, origin="project", role=role, **kw)]
+
+        self.assertEqual(ids(), ["PRO-001", "PIT-001"], "不给角色：都召回")
+        self.assertEqual(ids("builder"), ["PRO-001", "PIT-001"])
+        self.assertEqual(ids("challenger"), ["PIT-001"], "协议只写给 builder")
+        self.assertEqual(ids("challenger", query=["链接"]), ["PIT-001"], "带关键词时协议同样按角色过滤")
+        self.assertEqual(ids("Builder", query=["链接"]), ["PRO-001", "PIT-001"], "角色不分大小写")
+
+        def glob(role=None) -> list:
+            return [r["id"] for r in mem.recall(self.ws, origin="global", role=role)]
+
+        self.assertEqual(len(glob()), 8, "不给角色：通用卡全部召回")
+        self.assertEqual(glob("lead"), ["GPIT-001", "GPIT-002", "GPIT-005", "GPIT-006", "GPIT-007", "GPIT-008"], "含 * 的对 lead 也适用")
+        self.assertEqual(glob("builder"), ["GPIT-001", "GPIT-002", "GPIT-003", "GPIT-005"], "写给 builder 的，加上含 * 的")
+        self.assertEqual(glob("challenger"), ["GPIT-001", "GPIT-002", "GPIT-004", "GPIT-005", "GPIT-007", "GPIT-008"])
+
+        out = self.ok("recall", "--origin", "global", "--role", "builder")
+        self.assertIn("召回 4 张（角色 builder）", out)
+        self.assertEqual(self.listed_ids(out), ["GPIT-001", "GPIT-002", "GPIT-003", "GPIT-005"])
+        code, out, _ = self.run_cli("--json", "recall", "--origin", "global", "--role", "nobody")
+        self.assertEqual(
+            ([c["id"] for c in json.loads(out)["cards"]], json.loads(out)["role"]),
+            (["GPIT-001", "GPIT-002", "GPIT-005"], "nobody"),
+            "谁都没写的角色：只剩含 * 的卡",
+        )
 
     def test_list_and_recall_output_is_readable(self):
         self.add("pitfall", "克隆后技能链接是断的", "--stage", "S3", "--keywords", "链接", "--body", BODY)

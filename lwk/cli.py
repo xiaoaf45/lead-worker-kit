@@ -97,6 +97,8 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--origin", choices=("project", "global"))
     c.add_argument("--limit", type=int, default=20)
     c.add_argument("--no-record", action="store_true", help="不把本次命中记进 .lwk/memory/_usage.jsonl")
+    c.add_argument("--no-protocols", action="store_true", help="带关键词时不附带常驻协议（缺省必带生效中的常驻协议，排在最前）")
+    c.add_argument("--role", help="当前角色，如 builder、challenger；只召回写给这个角色的卡（没写 roles 或含 * 的卡对所有角色适用）")
 
     msub.add_parser("review", help="整理清单：列出该处理的卡（疑似重复、长期没命中、可转硬检查、没填阶段）", parents=[common])
     return p
@@ -187,16 +189,29 @@ def _run_memory(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
         return 0
 
     if cmd == "recall":
-        rows = mem.recall(ws, stage=args.stage, query=args.query, origin=origin, limit=args.limit, record=not args.no_record)
+        rows = mem.recall(
+            ws,
+            stage=args.stage,
+            query=args.query,
+            origin=origin,
+            limit=args.limit,
+            record=not args.no_record,
+            include_protocols=not args.no_protocols,
+            role=args.role,
+        )
         _, broken = mem.load_cards(ws, strict=False, origin=origin)
         if as_json:
-            out = {"workspace": norm_posix(ws), "stage": args.stage, "query": list(args.query), "cards": rows}
+            out = {"workspace": norm_posix(ws), "stage": args.stage, "role": args.role or "", "query": list(args.query), "cards": rows}
             if broken:
                 out["problems"] = broken
             _emit(out, True)
         else:
             _warn_broken(broken, as_json)
-            scope = "、".join(x for x in (f"阶段 {args.stage}" if args.stage else "", f"关键词 {' '.join(args.query)}" if args.query else "") if x)
+            scope = "、".join(
+                x
+                for x in (f"阶段 {args.stage}" if args.stage else "", f"角色 {args.role}" if args.role else "", f"关键词 {' '.join(args.query)}" if args.query else "")
+                if x
+            )
             print(f"召回 {len(rows)} 张" + (f"（{scope}）" if scope else ""))
             for row in rows:
                 print(f"{row['id']}  {row['label']}{'（通用）' if row['origin'] == 'global' else ''}  {row['title']}")

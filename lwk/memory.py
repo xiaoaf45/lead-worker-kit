@@ -94,6 +94,11 @@ class Card:
     def matches_stage(self, stage: Optional[str]) -> bool:
         return not stage or not self.stages or stage in self.stages
 
+    def matches_role(self, role: Optional[str]) -> bool:
+        """卡片没写 roles 就对全部角色适用；写了则含 * 或含该角色才适用。"""
+        roles = [r.lower() for r in split_list(self.extra.get("roles", ""))]
+        return not role or not roles or "*" in roles or role.strip().lower() in roles
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "id": self.id,
@@ -491,6 +496,37 @@ def validate(cards: Sequence[Card]) -> List[Problem]:
 # ───────────────────────── 召回 ─────────────────────────
 
 
+def _whole_in(text: str, word: str) -> bool:
+    """word 是否作为整词出现在 text 里（两侧不再是字母、数字或下划线）。"""
+    return re.search(rf"(?<![A-Za-z0-9_]){re.escape(word)}(?![A-Za-z0-9_])", text) is not None
+
+
+def _inside_ok(part: str, whole: str) -> bool:
+    """part 是 whole 的一部分时算不算命中。纯 ASCII 的短词（不足 3 个字符）不算，长的要按整词对上。"""
+    if part.isascii():
+        return len(part) >= 3 and _whole_in(whole, part)
+    return len(part) >= 2
+
+
+def keyword_matches(term: str, keyword: str) -> bool:
+    """查询词与触发词是否算命中。
+
+    互相包含算命中，比如“子模”对得上“子模块”，中文没有词边界，靠包含才查得到。但纯 ASCII 的词
+    要收严：不足 3 个字符的（如 id、go）只在完全相等时算，否则 id 会命中 width，go 会命中 good；
+    够长的也要作为整词出现在对方里才算。
+    """
+    k = keyword.strip().lower()
+    if not k or not term:
+        return False
+    if term == k:
+        return True
+    if term in k:
+        return _inside_ok(term, k)
+    if k in term:
+        return _inside_ok(k, term)
+    return False
+
+
 def recall(
     ws: Path,
     *,
@@ -499,10 +535,16 @@ def recall(
     origin: Optional[str] = None,
     limit: int = 20,
     record: bool = True,
+    include_protocols: bool = True,
+    role: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """召回：先按阶段筛，再按触发词、标题、正文匹配。没有给词时列出阶段内全部生效的卡。
+    """召回：先按阶段与角色筛，再按触发词、标题、正文匹配。没有给词时列出阶段内全部生效的卡。
 
     返回的每一项带 reasons，说明这张卡为什么被召回：Lead 要能判断该不该把它注入派发卡。
+
+    带关键词时，生效中的常驻协议（protocol）必被带上并排在最前：它们是每次对齐都要读的规矩，
+    不因为没命中关键词被过滤，也不因为条数上限被挤掉。只因“必读”带上的协议不算关键词命中。
+    include_protocols 为假时不带。limit 只管命中关键词的卡。
 
     带关键词的召回会把命中记进 .lwk/memory/_usage.jsonl，供 review 判断哪些卡长期没用上、
     哪些用得多该做成硬检查。不带关键词的罗列不算命中。record 为假时不记。
@@ -510,9 +552,14 @@ def recall(
     cards, _ = load_cards(ws, strict=False, origin=origin)  # 读不出的卡跳过，由 doctor 报出
     terms = [q.strip().lower() for q in query if q.strip()]
     order = {"protocol": 0, "pitfall": 1, "decision": 2}
+
+    def rank(card: Card) -> Tuple[int, bool, str]:
+        return (order.get(card.kind, 9), card.origin != "project", card.id)
+
+    protocols: List[Tuple[int, Card, List[str]]] = []
     hits: List[Tuple[int, Card, List[str]]] = []
     for c in cards:
-        if c.status != "active" or not c.matches_stage(stage):
+        if c.status != "active" or not c.matches_stage(stage) or not c.matches_role(role):
             continue
         reasons: List[str] = []
         score = 0
@@ -521,7 +568,7 @@ def recall(
         if not terms and c.kind == "protocol":
             reasons.append("常驻协议")
         for t in terms:
-            if any(t in k.lower() or k.lower() in t for k in c.keywords):
+            if any(keyword_matches(t, k) for k in c.keywords):
                 score += 3
                 reasons.append(f"触发词：{t}")
             elif t in c.title.lower():
@@ -530,14 +577,20 @@ def recall(
             elif t in c.body.lower():
                 score += 1
                 reasons.append(f"正文：{t}")
-        if terms and score == 0:
+        mandatory = bool(terms) and c.kind == "protocol" and include_protocols
+        if terms and score == 0 and not mandatory:
             continue
-        hits.append((score, c, reasons))
-    hits.sort(key=lambda h: (-h[0], order.get(h[1].kind, 9), h[1].origin != "project", h[1].id))
-    rows = [dict(c.to_dict(), score=score, reasons=reasons) for score, c, reasons in hits[:limit]]
+        if mandatory:
+            reasons.append("常驻协议（必读）")
+        (protocols if mandatory else hits).append((score, c, reasons))
+
+    protocols.sort(key=lambda h: (-h[0], *rank(h[1])))
+    hits.sort(key=lambda h: (-h[0], *rank(h[1])))
+    must_rows = [dict(c.to_dict(), score=score, reasons=reasons) for score, c, reasons in protocols]
+    hit_rows = [dict(c.to_dict(), score=score, reasons=reasons) for score, c, reasons in hits[:limit]]
     if terms and record:
-        record_hits(ws, rows, stage, terms)
-    return rows
+        record_hits(ws, [r for r in (*must_rows, *hit_rows) if r["score"] > 0], stage, terms)
+    return must_rows + hit_rows
 
 
 # ───────────────────────── 命中记录与整理 ─────────────────────────
