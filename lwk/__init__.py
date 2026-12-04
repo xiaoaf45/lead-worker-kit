@@ -53,17 +53,21 @@ def sha256_file(path: Path) -> str:
 def resolve_workspace_root(explicit: Optional[str] = None) -> Path:
     """定位工作区根目录（含 .lwk/config.json 的目录）。
 
-    优先级：显式传入的路径；当前目录向上查找；套件以子模块形态挂在工作区内时取其父目录；当前目录。
+    优先级：显式传入的路径；套件所在的工作区；当前目录向上查找；当前目录。
+
+    套件所在的工作区优先于当前目录：套件副本与它的工作区的配置、版本绑定在一起，
+    而命令常以绝对路径被调用，调用时的当前目录可能在完全无关的另一个工作区里。
     """
     if explicit:
         return Path(explicit).resolve()
+
+    own = KIT_ROOT.parent
+    if (own / ".lwk" / "config.json").is_file():
+        return own.resolve()
 
     cwd = Path.cwd().resolve()
     for candidate in (cwd, *cwd.parents):
         if (candidate / ".lwk" / "config.json").is_file():
             return candidate
-
-    if (KIT_ROOT.parent / ".lwk" / "config.json").is_file():
-        return KIT_ROOT.parent.resolve()
 
     return cwd

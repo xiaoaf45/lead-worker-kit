@@ -96,6 +96,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if as_json:
                 _emit(out, True)
             else:
+                print(f"工作区：{out['workspace']}")
                 print("已同步：" + ("、".join(res.changed) if res.changed else "无改动"))
                 print(f"技能链接：{res.link}")
             return 0

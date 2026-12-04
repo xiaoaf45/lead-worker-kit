@@ -27,6 +27,7 @@ from . import KIT_ROOT, norm_posix
 from .policy import (
     AGENTS_BEGIN,
     AGENTS_END,
+    CONFIG_SCHEMA,
     DEFAULT_KIT_NAME,
     DEFAULT_KIT_REF,
     DEFAULT_PROFILE,
@@ -214,6 +215,12 @@ def load_config(ws: Path) -> Dict[str, Any]:
     cfg = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(cfg, dict):
         raise ValueError(".lwk/config.json 必须是 JSON 对象")
+    if cfg.get("schemaVersion") != CONFIG_SCHEMA:
+        # 其他版本的工作区有自己的受管文件和运行态，v2 不去改动它。
+        raise ValueError(
+            f"{norm_posix(path)} 的 schemaVersion 为 {cfg.get('schemaVersion')!r}，不是 v2 配置"
+            f"（应为 {CONFIG_SCHEMA}）。lwk v2 不改动其他版本的工作区。"
+        )
     return cfg
 
 
@@ -312,6 +319,9 @@ def init_workspace(
         )
 
     name = (name or ws.name).strip()
+    if config_path(ws).is_file():
+        # 动盘之前先确认这是 v2 工作区；其他版本的配置不接管。
+        load_config(ws)
     ws.mkdir(parents=True, exist_ok=True)
     if use_git and not (ws / ".git").exists():
         _git(ws, "init", "-b", "main")

@@ -274,6 +274,44 @@ class WorkspaceTests(unittest.TestCase):
             init_workspace(target)
         self.assertFalse(target.exists(), "失败时不应留下半成品目录")
 
+    def test_v1_workspace_is_refused(self):
+        """带其他版本配置的工作区，v2 的 sync 与 init 都拒绝改动，doctor 报失败。"""
+        old = self.base / "旧工作区"
+        (old / ".lwk").mkdir(parents=True)
+        (old / ".lwk" / "config.json").write_text('{"schemaVersion": 1, "projectName": "old"}', encoding="utf-8")
+        agents = old / "AGENTS.md"
+        agents.write_text("# 旧规范\n", encoding="utf-8")
+
+        with self.assertRaises(ValueError) as ctx:
+            sync_workspace(old)
+        self.assertIn("schemaVersion", str(ctx.exception))
+        with self.assertRaises(ValueError):
+            init_workspace(old, kit_url=str(self.kit))
+        self.assertFalse((old / "lwk_v2").exists(), "拒绝时不添加子模块")
+        self.assertEqual(agents.read_text(encoding="utf-8"), "# 旧规范\n")
+
+        rep = doctor_workspace(old)
+        by = {c["name"]: c for c in rep["checks"]}
+        self.assertEqual(by["config"]["status"], "fail")
+        self.assertFalse(rep["ok"])
+
+    def test_kit_workspace_takes_priority_over_cwd(self):
+        """命令以绝对路径从别处调用时，定位到套件所在的工作区，而不是当前目录所在的工作区。"""
+        import lwk
+
+        other = self.base / "另一个工作区"
+        init_workspace(other, kit_url=str(self.kit))
+        kit_in_ws = self.ws / "lwk_v2"
+        cwd = os.getcwd()
+        try:
+            os.chdir(other)
+            self.assertEqual(lwk.resolve_workspace_root(), other.resolve())
+            with patch.object(lwk, "KIT_ROOT", kit_in_ws), patch.object(install, "KIT_ROOT", kit_in_ws):
+                self.assertEqual(lwk.resolve_workspace_root(), self.ws.resolve())
+                self.assertEqual(sync_workspace(lwk.resolve_workspace_root()).changed, [])
+        finally:
+            os.chdir(cwd)
+
     def test_init_with_custom_kit_name(self):
         ws2 = self.base / "另一个工作区"
         init_workspace(ws2, kit_url=str(self.kit), kit_name="kit")
