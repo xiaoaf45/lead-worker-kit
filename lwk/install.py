@@ -1,0 +1,474 @@
+"""工作区初始化、受管文件同步与入库口径自检。
+
+- init：建工作区（git init、挂套件子模块、写配置），随后执行 sync。
+- sync：只写工作区里的受管内容——AGENTS.md 的 LWK 托管段、CLAUDE.md 受管块、.gitignore 受管块、
+  lwk-dispatch 技能、.claude/skills 链接与目录骨架；受管内容之外一律不碰。
+- doctor：核对套件子模块、技能链接、受管文件是否最新，以及有没有“该忽略却被跟踪”的文件。
+
+写入约定：内容不变不写；写时先落临时文件再改名，改名遇到占用则退避重试
+（Windows 上的杀毒或索引服务会短暂占用刚生成的文件，单次改名可能报“拒绝访问”）。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from . import KIT_ROOT, norm_posix
+from .policy import (
+    AGENTS_BEGIN,
+    AGENTS_END,
+    DEFAULT_KIT_NAME,
+    DEFAULT_KIT_REF,
+    DEFAULT_PROFILE,
+    GITIGNORE_BEGIN,
+    GITIGNORE_END,
+    PROFILES,
+    REQUIRED_ASSETS,
+    base_violation,
+    gitignore_base_text,
+    runtime_violation,
+)
+from .render import SKILL, managed_blocks, render, workspace_context
+
+GITATTRIBUTES = "# 不做换行转换，保证文件字节与哈希在各平台一致。\n* -text\n"
+SKILL_PATH = ".agents/skills/lwk-dispatch/SKILL.md"
+REPLACE_ATTEMPTS = 10
+
+
+# ───────────────────────── 文件写入 ─────────────────────────
+
+
+def _replace(src: Path, dst: Path) -> None:
+    """改名；目标被短暂占用时退避重试。"""
+    for attempt in range(REPLACE_ATTEMPTS):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+def write_text(path: Path, text: str) -> bool:
+    """内容不变则不写。返回是否写入。"""
+    data = text.encode("utf-8")
+    try:
+        if path.read_bytes() == data:
+            return False
+    except OSError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".lwktmp")
+    with tmp.open("wb") as f:
+        f.write(data)
+    _replace(tmp, path)
+    return True
+
+
+def _check_markers(text: str, begin: str, end: str) -> bool:
+    """标记要么都没有，要么各有一处且开头在结尾之前。返回是否已存在受管段。"""
+    nb, ne = text.count(begin), text.count(end)
+    if nb != ne or nb > 1 or (nb == 1 and text.index(begin) > text.index(end)):
+        raise ValueError(f"受管标记不成对：{begin} / {end}（应各有一处，且开头在结尾之前）")
+    return nb == 1
+
+
+def replace_block(text: str, begin: str, end: str, block: str) -> str:
+    """把 begin/end 之间的内容换成 block；没有标记时在末尾追加带标记的受管段。"""
+    wrapped = f"{begin}\n{block.rstrip(chr(10))}\n{end}"
+    if not _check_markers(text, begin, end):
+        head = text.rstrip("\n")
+        return (head + "\n\n" if head else "") + wrapped + "\n"
+    head, rest = text.split(begin, 1)
+    _, tail = rest.split(end, 1)
+    head = head.rstrip("\n")
+    tail = tail.lstrip("\n")
+    return (head + "\n\n" if head else "") + wrapped + ("\n\n" + tail if tail.strip() else "\n")
+
+
+def extract_block(text: str, begin: str, end: str) -> str:
+    if not _check_markers(text, begin, end):
+        raise ValueError(f"缺少受管段（{begin} … {end}）：运行 lwk sync")
+    return text.split(begin, 1)[1].split(end, 1)[0].strip()
+
+
+# ───────────────────────── git 与链接 ─────────────────────────
+
+
+def _git(cwd: Path, *args: str, check: bool = True) -> str:
+    res = subprocess.run(
+        ["git", *args], cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace"
+    )
+    if check and res.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} 失败：{res.stderr.strip()}")
+    return res.stdout
+
+
+def _git_ok(cwd: Path, *args: str) -> bool:
+    res = subprocess.run(
+        ["git", *args], cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace"
+    )
+    return res.returncode == 0
+
+
+def _is_link_like(path: Path) -> bool:
+    """符号链接或目录联接（Windows 重解析点）。不跟随链接。"""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return os.path.islink(path) or bool(
+        getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _same_dir(a: Path, b: Path) -> bool:
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def ensure_skills_link(ws: Path) -> str:
+    """让 .claude/skills 指向 .agents/skills。返回 symlink / junction / kept。"""
+    link = ws / ".claude" / "skills"
+    target = ws / ".agents" / "skills"
+    target.mkdir(parents=True, exist_ok=True)
+
+    if _is_link_like(link):
+        if not _same_dir(link, target):
+            raise ValueError(f".claude/skills 是链接但不指向 .agents/skills，请先手动处理")
+        return "kept"
+    if link.exists():
+        names = {p.name for p in link.iterdir()}
+        if names <= {"lwk-dispatch"}:
+            shutil.rmtree(link)  # v1 留下的受管副本，sync 会重建
+        else:
+            raise ValueError(
+                ".claude/skills 是普通目录且含其他技能：请先把它们移到 .agents/skills，再运行 lwk sync"
+            )
+
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(os.path.relpath(target, link.parent), link, target_is_directory=True)
+        return "symlink"
+    except OSError:
+        pass
+    if os.name == "nt":
+        try:
+            import _winapi  # Windows 专用；无需管理员权限
+
+            _winapi.CreateJunction(str(target), str(link))
+            return "junction"
+        except (ImportError, OSError):
+            pass
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True
+        )
+        return "junction"
+    raise OSError(f"无法创建技能链接：{link}")
+
+
+def read_gitmodules(ws: Path) -> Dict[str, str]:
+    path = ws / ".gitmodules"
+    if not path.is_file():
+        return {}
+    out: Dict[str, str] = {}
+    section: Optional[str] = None
+    for line in path.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        m = re.match(r'\[submodule "(.+)"\]', s)
+        if m:
+            section = m.group(1)
+            continue
+        if section and "=" in s and not s.startswith("#"):
+            k, v = s.split("=", 1)
+            if k.strip() in ("url", "branch", "path"):
+                out[k.strip()] = v.strip()
+    return out
+
+
+def _is_local_url(url: str) -> bool:
+    return bool(re.match(r"^[A-Za-z]:[\\/]", url)) or url.startswith(("./", "../")) or os.path.isabs(url)
+
+
+# ───────────────────────── 配置 ─────────────────────────
+
+
+def config_path(ws: Path) -> Path:
+    return ws / ".lwk" / "config.json"
+
+
+def load_config(ws: Path) -> Dict[str, Any]:
+    path = config_path(ws)
+    if not path.is_file():
+        raise FileNotFoundError("缺少 .lwk/config.json：请先运行 lwk init")
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict):
+        raise ValueError(".lwk/config.json 必须是 JSON 对象")
+    return cfg
+
+
+def _write_config(ws: Path, *, name: str, profile: str, kit_name: str, kit_ref: str) -> Dict[str, Any]:
+    path = config_path(ws)
+    if not path.is_file():
+        write_text(path, render("config.json", name=name, profile=profile, kit_dir=kit_name, kit_ref=kit_ref))
+    return load_config(ws)
+
+
+# ───────────────────────── init 与 sync ─────────────────────────
+
+
+@dataclass
+class SyncResult:
+    changed: List[str] = field(default_factory=list)
+    link: str = "kept"
+
+
+def sync_workspace(ws: Path) -> SyncResult:
+    """按当前套件版本刷新受管文件。幂等：再次运行不改任何内容。"""
+    ws = Path(ws).resolve()
+    cfg = load_config(ws)
+    profile = cfg.get("profile") or DEFAULT_PROFILE
+    if profile not in PROFILES:
+        raise ValueError(f"未知目录骨架 {profile!r}，可用：{', '.join(PROFILES)}")
+
+    ctx = workspace_context(cfg)
+    blocks = managed_blocks(ctx)
+    changed: List[str] = []
+
+    for d in PROFILES[profile]["dirs"]:
+        (ws / d).mkdir(parents=True, exist_ok=True)
+    for d in PROFILES[profile]["keep"]:
+        if not any((ws / d).iterdir()) and write_text(ws / d / ".gitkeep", ""):
+            changed.append(f"{d}/.gitkeep")
+
+    if not (ws / ".gitattributes").exists() and write_text(ws / ".gitattributes", GITATTRIBUTES):
+        changed.append(".gitattributes")
+
+    agents = ws / "AGENTS.md"
+    if not agents.exists() and write_text(agents, render("agents.md", **ctx)):
+        changed.append("AGENTS.md（新建）")
+    text = agents.read_text(encoding="utf-8")
+    new = replace_block(text, AGENTS_BEGIN, AGENTS_END, blocks["agents_section"])
+    if new != text and write_text(agents, new):
+        changed.append("AGENTS.md")
+
+    claude = ws / "CLAUDE.md"
+    text = claude.read_text(encoding="utf-8") if claude.exists() else ""
+    new = replace_block(text, AGENTS_BEGIN, AGENTS_END, blocks["claude_md"])
+    if new != text and write_text(claude, new):
+        changed.append("CLAUDE.md")
+
+    gi = ws / ".gitignore"
+    text = gi.read_text(encoding="utf-8") if gi.exists() else gitignore_base_text()
+    new = replace_block(text, GITIGNORE_BEGIN, GITIGNORE_END, blocks["gitignore_block"])
+    if new != text and write_text(gi, new):
+        changed.append(".gitignore")
+
+    if not (ws / "MAP.md").exists() and write_text(ws / "MAP.md", render("map.md", **ctx)):
+        changed.append("MAP.md（新建）")
+
+    if write_text(ws / SKILL_PATH, blocks["skill"]):
+        changed.append(SKILL_PATH)
+
+    return SyncResult(changed, ensure_skills_link(ws))
+
+
+def init_workspace(
+    target: Path,
+    *,
+    name: Optional[str] = None,
+    profile: str = DEFAULT_PROFILE,
+    kit_url: Optional[str] = None,
+    kit_ref: str = DEFAULT_KIT_REF,
+    kit_name: Optional[str] = None,
+    use_git: bool = True,
+) -> Dict[str, Any]:
+    """建工作区：git init、挂套件子模块（若缺）、写配置，然后 sync。可重复运行。"""
+    ws = Path(target).resolve()
+    here = KIT_ROOT.resolve()
+    # 套件本身就在目标工作区里（以子模块或克隆形态挂在根目录下）时，不再添加子模块。
+    kit_inside = here.parent == ws
+    kit_name = here.name if kit_inside else (kit_name or DEFAULT_KIT_NAME)
+    if not kit_inside and not kit_url and not (ws / kit_name / ".git").exists():
+        # 先检查再动手：可预期的错误不应留下半初始化的目录或仓库。
+        raise ValueError(
+            f"工作区里没有套件子模块 {kit_name}/。"
+            f"请先 git submodule add -b {kit_ref} <套件地址> {kit_name}，或传 --kit-url。"
+        )
+
+    name = (name or ws.name).strip()
+    ws.mkdir(parents=True, exist_ok=True)
+    if use_git and not (ws / ".git").exists():
+        _git(ws, "init", "-b", "main")
+    if not kit_inside and not (ws / kit_name / ".git").exists():
+        _git(ws, "-c", "protocol.file.allow=always", "submodule", "add", "-b", kit_ref, kit_url, kit_name)
+
+    config_created = not config_path(ws).exists()
+    _write_config(ws, name=name, profile=profile, kit_name=kit_name, kit_ref=kit_ref)
+    result = sync_workspace(ws)
+    return {
+        "workspace": norm_posix(ws),
+        "configCreated": config_created,
+        "changed": result.changed,
+        "link": result.link,
+    }
+
+
+# ───────────────────────── doctor ─────────────────────────
+
+
+def map_unregistered(ws: Path) -> List[str]:
+    """task/ 下没有在 MAP.md 中登记的任务档案。"""
+    map_text = (ws / "MAP.md").read_text(encoding="utf-8") if (ws / "MAP.md").is_file() else ""
+    return [p.name for p in sorted((ws / "task").glob("*.md")) if p.name not in map_text]
+
+
+def doctor_workspace(ws: Path) -> Dict[str, Any]:
+    """自检。fail 会让命令以非零退出；warn 只是提醒。"""
+    ws = Path(ws).resolve()
+    checks: List[Dict[str, str]] = []
+
+    def add(name: str, status: str, detail: str = "") -> None:
+        checks.append({"name": name, "status": status, "detail": detail})
+
+    add("python", "ok" if sys.version_info >= (3, 9) else "fail", f"{sys.version.split()[0]}（要求 3.9 及以上）")
+
+    is_repo = (ws / ".git").exists()
+    add("git", "ok" if is_repo else "warn", "" if is_repo else "不是 git 仓库，入库口径检查已跳过")
+    tracked = set(filter(None, _git(ws, "ls-files", "-z", check=False).split("\0"))) if is_repo else set()
+
+    try:
+        cfg = load_config(ws)
+    except (OSError, ValueError) as exc:
+        add("config", "fail", str(exc))
+        return _report(ws, checks)
+    profile = cfg.get("profile") or DEFAULT_PROFILE
+    add("config", "ok", f"工作区 {cfg.get('workspace') or '-'}，目录骨架 {profile}")
+
+    kit = cfg.get("kit") or {}
+    kit_dir = kit.get("submodule") or DEFAULT_KIT_NAME
+    kit_ref = kit.get("ref") or DEFAULT_KIT_REF
+    kit_path = ws / kit_dir
+    if not (kit_path / ".git").exists():
+        add("kit", "fail", f"套件子模块 {kit_dir}/ 未检出：运行 git submodule update --init")
+    else:
+        head = _git(kit_path, "rev-parse", "--short", "HEAD", check=False).strip()
+        if _git(kit_path, "status", "--porcelain", check=False).strip():
+            add("kit", "fail", f"{kit_dir}@{head} 有未提交改动；套件目录应保持只读")
+        else:
+            add("kit", "ok", f"{kit_dir}@{head}（跟踪 {kit_ref}）")
+
+    gm = read_gitmodules(ws)
+    if gm:
+        if _is_local_url(gm.get("url", "")):
+            add("kit:url", "warn", "套件地址是本机路径，其他机器无法克隆；推送套件分支后用 git submodule set-url 换成远端地址")
+        if gm.get("branch") and gm["branch"] != kit_ref:
+            add("kit:ref", "warn", f".gitmodules 跟踪 {gm['branch']}，配置为 {kit_ref}")
+        if is_repo and _git_ok(ws, "check-ignore", "--no-index", "-q", gm.get("path") or kit_dir):
+            add("kit:ignored", "fail", f"套件子模块 {kit_dir}/ 被 .gitignore 忽略，提交后其他人拿不到套件")
+
+    ctx = workspace_context(cfg)
+    blocks = managed_blocks(ctx)
+
+    agents = ws / "AGENTS.md"
+    if not agents.exists():
+        add("agents", "fail", "缺少 AGENTS.md：运行 lwk sync")
+    else:
+        try:
+            current = extract_block(agents.read_text(encoding="utf-8"), AGENTS_BEGIN, AGENTS_END)
+        except ValueError as exc:
+            add("agents", "fail", str(exc))
+        else:
+            same = current == blocks["agents_section"].strip()
+            add("agents", "ok" if same else "warn", "LWK 托管段与套件一致" if same else "LWK 托管段与套件不一致：运行 lwk sync")
+
+    claude = ws / "CLAUDE.md"
+    if not claude.exists():
+        add("claude_md", "warn", "缺少 CLAUDE.md：运行 lwk sync")
+    else:
+        try:
+            current = extract_block(claude.read_text(encoding="utf-8"), AGENTS_BEGIN, AGENTS_END)
+        except ValueError as exc:
+            add("claude_md", "fail", str(exc))
+        else:
+            add("claude_md", "ok" if current == blocks["claude_md"].strip() else "warn", "" if current == blocks["claude_md"].strip() else "与套件不一致：运行 lwk sync")
+
+    gi = ws / ".gitignore"
+    if not gi.exists():
+        add("gitignore", "fail", "缺少 .gitignore：运行 lwk sync")
+    else:
+        try:
+            current = extract_block(gi.read_text(encoding="utf-8"), GITIGNORE_BEGIN, GITIGNORE_END)
+        except ValueError as exc:
+            add("gitignore", "fail", str(exc))
+        else:
+            add("gitignore", "ok" if current == blocks["gitignore_block"].strip() else "warn", "" if current == blocks["gitignore_block"].strip() else "受管块与套件不一致：运行 lwk sync")
+
+    skill = ws / SKILL_PATH
+    if not skill.exists():
+        add("skill", "warn", f"缺少 {SKILL_PATH}：运行 lwk sync")
+    else:
+        same = skill.read_text(encoding="utf-8") == blocks["skill"]
+        add("skill", "ok" if same else "warn", "" if same else "lwk-dispatch 技能与套件不一致：运行 lwk sync")
+
+    link = ws / ".claude" / "skills"
+    if _is_link_like(link):
+        if _same_dir(link, ws / ".agents" / "skills"):
+            add("skills_link", "ok", ".claude/skills 指向 .agents/skills")
+        else:
+            add("skills_link", "fail", ".claude/skills 是链接但不指向 .agents/skills")
+    elif link.exists():
+        add("skills_link", "fail", ".claude/skills 是普通目录；技能应只维护在 .agents/skills")
+    else:
+        add("skills_link", "warn", "缺少 .claude/skills 链接：运行 lwk sync")
+
+    if is_repo:
+        bad = [f for f in sorted(tracked) if runtime_violation(f)]
+        if bad:
+            add("policy:runtime", "fail", f"{len(bad)} 个运行态文件被跟踪：{', '.join(bad[:5])}")
+        else:
+            add("policy:runtime", "ok", "没有运行态文件被跟踪")
+
+        bad = [f for f in sorted(tracked) if base_violation(f)]
+        if bad:
+            add("policy:temp", "warn", f"{len(bad)} 个临时或缓存文件被跟踪：{', '.join(bad[:5])}")
+        else:
+            add("policy:temp", "ok", "没有临时或缓存文件被跟踪")
+
+        missing = [a for a in REQUIRED_ASSETS if not (ws / a).exists()]
+        untracked = [a for a in REQUIRED_ASSETS if (ws / a).exists() and norm_posix(a) not in tracked]
+        if missing:
+            add("assets", "fail", f"缺少必备文件：{', '.join(missing)}")
+        elif untracked:
+            add("assets", "warn", f"尚未提交：{', '.join(untracked)}")
+        else:
+            add("assets", "ok", "必备文件均已入库")
+
+    if profile in PROFILES:
+        missing = [d for d in PROFILES[profile]["dirs"] if not (ws / d).is_dir()]
+        if missing:
+            add("skeleton", "warn", f"缺少目录：{', '.join(missing)}（运行 lwk sync 重建）")
+        else:
+            add("skeleton", "ok", f"目录骨架 {profile} 齐全")
+
+    unregistered = map_unregistered(ws)
+    if unregistered:
+        add("map", "warn", f"{len(unregistered)} 个任务档案未登记到 MAP.md：{', '.join(unregistered[:4])}")
+    else:
+        add("map", "ok", "任务档案均已登记到 MAP.md")
+
+    return _report(ws, checks)
+
+
+def _report(ws: Path, checks: List[Dict[str, str]]) -> Dict[str, Any]:
+    return {"workspace": norm_posix(ws), "ok": not any(c["status"] == "fail" for c in checks), "checks": checks}

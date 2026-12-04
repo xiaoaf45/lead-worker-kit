@@ -1,6 +1,18 @@
+# Python 缓存
 __pycache__/
 *.py[cod]
-*$py.class
 .pytest_cache/
+
+# 临时文件与测试沙箱
 tmp/
-.lwk/sandboxes/
+tests/.work/
+
+# 打包产物
+dist/
+build/
+
+# 运行态：套件仓库不保存任何工作区的记忆、状态或记录
+.lwk/
+
+# Claude Code 的技能入口是指向 .agents/skills 的链接；开发者需要时手动创建，不入库
+.claude/skills

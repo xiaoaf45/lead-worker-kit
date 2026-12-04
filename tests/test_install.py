@@ -1,0 +1,282 @@
+"""init / sync / doctor 的行为测试：全部在临时目录里建工作区，不触碰真实仓库。"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
+
+KIT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(KIT_ROOT))
+
+import lwk.install as install  # noqa: E402
+from lwk import cli  # noqa: E402
+from lwk.install import doctor_workspace, init_workspace, sync_workspace  # noqa: E402
+from lwk.policy import (  # noqa: E402
+    AGENTS_BEGIN,
+    AGENTS_END,
+    GITIGNORE_BEGIN,
+    match_pattern,
+)
+
+GIT_IDENTITY = ("-c", "user.name=lwk-test", "-c", "user.email=lwk-test@example.invalid")
+SKILL_REL = ".agents/skills/lwk-dispatch/SKILL.md"
+MANAGED_FILES = (
+    "AGENTS.md",
+    "CLAUDE.md",
+    "MAP.md",
+    ".gitignore",
+    ".gitattributes",
+    ".lwk/config.json",
+    SKILL_REL,
+    "doc/.gitkeep",
+    "harness/.gitkeep",
+    "task/.gitkeep",
+)
+
+
+def make_kit_repo(path: Path) -> None:
+    """造一个最小的“套件仓库”：一个提交，分支 v2。"""
+    path.mkdir(parents=True)
+    subprocess.run(["git", "init", "-b", "v2", str(path)], check=True, capture_output=True)
+    (path / "VERSION").write_text("0-test\n", encoding="utf-8")
+    subprocess.run(["git", *GIT_IDENTITY, "add", "VERSION"], cwd=str(path), check=True, capture_output=True)
+    subprocess.run(["git", *GIT_IDENTITY, "commit", "-m", "init"], cwd=str(path), check=True, capture_output=True)
+
+
+def run_cli(*args: str):
+    buf = StringIO()
+    with redirect_stdout(buf):
+        code = cli.main(list(args))
+    return code, buf.getvalue()
+
+
+def is_reparse_point(path: Path) -> bool:
+    return os.path.islink(path) or bool(getattr(os.lstat(path), "st_file_attributes", 0) & 0x400)
+
+
+class WorkspaceTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="lwk_")
+        self.base = Path(self._tmp.name)
+        self.kit = self.base / "套件仓库"
+        make_kit_repo(self.kit)
+        self.ws = self.base / "工作区 测试"
+        init_workspace(self.ws, name="演示", kit_url=str(self.kit))
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def git(self, *args: str) -> str:
+        res = subprocess.run(["git", *args], cwd=str(self.ws), capture_output=True, text=True, encoding="utf-8")
+        return res.stdout
+
+    def tracked(self):
+        return [f for f in self.git("ls-files", "-z").split("\0") if f]
+
+    def statuses(self):
+        return {c["name"]: c["status"] for c in doctor_workspace(self.ws)["checks"]}
+
+    def snapshot(self):
+        return {f: (self.ws / f).read_bytes() for f in MANAGED_FILES}
+
+    def test_init_creates_workspace(self):
+        for rel in (*MANAGED_FILES, ".gitmodules", "lwk_v2/VERSION"):
+            self.assertTrue((self.ws / rel).is_file(), f"缺少 {rel}")
+        self.assertTrue((self.ws / "tmp").is_dir())
+
+        cfg = json.loads((self.ws / ".lwk" / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["workspace"], "演示")
+        self.assertEqual(cfg["kit"], {"submodule": "lwk_v2", "ref": "v2"})
+        self.assertIn("branch = v2", (self.ws / ".gitmodules").read_text(encoding="utf-8"))
+
+        agents = (self.ws / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertEqual(agents.count(AGENTS_BEGIN), 1)
+        self.assertEqual(agents.count(AGENTS_END), 1)
+        self.assertIn("## 五、项目派单约定", agents)
+        self.assertIn("python -X utf8 lwk_v2/bin/lwk.py doctor", agents)
+
+        rendered = "".join((self.ws / f).read_text(encoding="utf-8") for f in MANAGED_FILES if f.endswith((".md", ".json")))
+        self.assertNotIn("${", rendered, "模板占位符没有全部替换")
+
+        st = self.statuses()
+        for name in ("git", "config", "kit", "agents", "claude_md", "gitignore", "skill", "skills_link", "skeleton", "map"):
+            self.assertEqual(st[name], "ok", name)
+        self.assertEqual(st["assets"], "warn", "尚未提交时只提醒")
+
+    def test_skills_link_points_to_agents_skills(self):
+        link = self.ws / ".claude" / "skills"
+        self.assertTrue(is_reparse_point(link), ".claude/skills 应是链接")
+        self.assertTrue((link / "lwk-dispatch" / "SKILL.md").is_file())
+        self.assertEqual(
+            os.path.normcase(os.path.realpath(link)),
+            os.path.normcase(os.path.realpath(self.ws / ".agents" / "skills")),
+        )
+        self.assertFalse(any(f.startswith(".claude/skills") for f in self.tracked()), "链接不应被跟踪")
+
+    def test_sync_is_idempotent(self):
+        before = self.snapshot()
+        second = sync_workspace(self.ws)
+        self.assertEqual(second.changed, [])
+        self.assertEqual(second.link, "kept")
+        self.assertEqual(before, self.snapshot())
+        code, out = run_cli("--workspace", str(self.ws), "--json", "sync")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["changed"], [])
+
+    def test_sync_preserves_user_content(self):
+        agents = self.ws / "AGENTS.md"
+        text = agents.read_text(encoding="utf-8")
+        agents.write_text(text.replace("## 五、项目派单约定\n", "## 五、项目派单约定\n\n本项目约定：演示。\n"), encoding="utf-8")
+
+        gi = self.ws / ".gitignore"
+        gi.write_text("# 我的规则\nsecret/\n\n" + gi.read_text(encoding="utf-8"), encoding="utf-8")
+
+        mine = self.ws / ".agents" / "skills" / "my-skill" / "SKILL.md"
+        mine.parent.mkdir(parents=True)
+        mine.write_text("---\nname: my-skill\n---\n", encoding="utf-8")
+
+        res = sync_workspace(self.ws)
+        self.assertEqual(res.changed, [])
+        self.assertIn("本项目约定：演示。", agents.read_text(encoding="utf-8"))
+        g = gi.read_text(encoding="utf-8")
+        self.assertTrue(g.startswith("# 我的规则\nsecret/\n"), "受管块之前的内容应原样保留")
+        self.assertEqual(g.count(GITIGNORE_BEGIN), 1)
+        self.assertTrue(mine.is_file())
+
+    def test_sync_restores_missing_managed_files(self):
+        shutil.rmtree(self.ws / ".claude")
+        (self.ws / SKILL_REL).unlink()
+        agents = self.ws / "AGENTS.md"
+        agents.write_text(agents.read_text(encoding="utf-8").split(AGENTS_BEGIN, 1)[0].rstrip("\n") + "\n", encoding="utf-8")
+
+        res = sync_workspace(self.ws)
+        self.assertEqual(sorted(res.changed), sorted(["AGENTS.md", SKILL_REL]))
+        self.assertIn(res.link, ("symlink", "junction"))
+        self.assertIn(AGENTS_END, (self.ws / "AGENTS.md").read_text(encoding="utf-8"))
+        st = self.statuses()
+        for name in ("agents", "skill", "skills_link", "claude_md", "gitignore"):
+            self.assertEqual(st[name], "ok", name)
+
+    def test_v1_skill_copy_is_replaced_by_link(self):
+        shutil.rmtree(self.ws / ".claude")
+        old = self.ws / ".claude" / "skills" / "lwk-dispatch" / "SKILL.md"
+        old.parent.mkdir(parents=True)
+        old.write_text("v1 副本", encoding="utf-8")
+        res = sync_workspace(self.ws)
+        self.assertIn(res.link, ("symlink", "junction"))
+        self.assertNotEqual((self.ws / ".claude" / "skills" / "lwk-dispatch" / "SKILL.md").read_text(encoding="utf-8"), "v1 副本")
+
+        shutil.rmtree(self.ws / ".claude")
+        other = self.ws / ".claude" / "skills" / "other" / "SKILL.md"
+        other.parent.mkdir(parents=True)
+        other.write_text("x", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            sync_workspace(self.ws)
+        self.assertTrue(other.is_file(), "用户自己的技能不能被删")
+
+    def test_doctor_flags_tracked_runtime_and_temp_files(self):
+        self.assertEqual(self.statuses()["policy:runtime"], "ok")
+        draft = self.ws / ".lwk" / "sandboxes" / "T1" / "p1" / "draft.md"
+        draft.parent.mkdir(parents=True)
+        draft.write_text("x", encoding="utf-8")
+        scratch = self.ws / "tmp" / "x.txt"
+        scratch.write_text("x", encoding="utf-8")
+        self.git("add", "-f", ".lwk/sandboxes/T1/p1/draft.md", "tmp/x.txt")
+
+        rep = doctor_workspace(self.ws)
+        by = {c["name"]: c for c in rep["checks"]}
+        self.assertEqual(by["policy:runtime"]["status"], "fail")
+        self.assertIn(".lwk/sandboxes/T1/p1/draft.md", by["policy:runtime"]["detail"])
+        self.assertEqual(by["policy:temp"]["status"], "warn")
+        self.assertFalse(rep["ok"])
+
+        code, out = run_cli("--workspace", str(self.ws), "doctor")
+        self.assertEqual(code, 1)
+        self.assertIn("[FAIL] policy:runtime", out)
+
+    def test_doctor_warns_on_stale_managed_and_unregistered_task(self):
+        agents = self.ws / "AGENTS.md"
+        agents.write_text(
+            agents.read_text(encoding="utf-8").replace("## Lead-Worker 协同（LWK 托管段）", "## 被手改的托管段"),
+            encoding="utf-8",
+        )
+        (self.ws / "task" / "20260101_演示_task.md").write_text("# 演示\n", encoding="utf-8")
+        st = self.statuses()
+        self.assertEqual(st["agents"], "warn")
+        self.assertEqual(st["map"], "warn")
+
+        res = sync_workspace(self.ws)
+        self.assertEqual(res.changed, ["AGENTS.md"])
+        map_md = self.ws / "MAP.md"
+        map_md.write_text(map_md.read_text(encoding="utf-8") + "| task/20260101_演示_task.md | 演示任务 | 2026-01-01 |\n", encoding="utf-8")
+        st = self.statuses()
+        self.assertEqual(st["agents"], "ok")
+        self.assertEqual(st["map"], "ok")
+
+    def test_mismatched_markers_are_rejected(self):
+        agents = self.ws / "AGENTS.md"
+        agents.write_text(agents.read_text(encoding="utf-8").replace(AGENTS_END, ""), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            sync_workspace(self.ws)
+        self.assertEqual(self.statuses()["agents"], "fail")
+
+    def test_init_is_repeatable_and_detects_kit_inside_workspace(self):
+        res = init_workspace(self.ws)
+        self.assertFalse(res["configCreated"])
+        with patch.object(install, "KIT_ROOT", self.ws / "lwk_v2"):
+            res = init_workspace(self.ws)
+        self.assertFalse(res["configCreated"])
+
+    def test_init_without_kit_needs_url(self):
+        target = self.base / "空工作区"
+        with self.assertRaises(ValueError):
+            init_workspace(target)
+        self.assertFalse(target.exists(), "失败时不应留下半成品目录")
+
+    def test_init_with_custom_kit_name(self):
+        ws2 = self.base / "另一个工作区"
+        init_workspace(ws2, kit_url=str(self.kit), kit_name="kit")
+        self.assertTrue((ws2 / "kit" / "VERSION").is_file())
+        cfg = json.loads((ws2 / ".lwk" / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["kit"]["submodule"], "kit")
+        self.assertIn("python -X utf8 kit/bin/lwk.py", (ws2 / "AGENTS.md").read_text(encoding="utf-8"))
+
+
+class PatternTests(unittest.TestCase):
+    def test_match_pattern(self):
+        hits = {
+            (".lwk/sandboxes/a/b.json", ".lwk/sandboxes/"),
+            (".lwk/sandboxes", ".lwk/sandboxes/"),
+            ("p/harness/tmp/x.py", "**/harness/tmp/"),
+            ("harness/tmp/x.py", "**/harness/tmp/"),
+            ("a/b.pyc", "*.pyc"),
+            (".claude/skills", ".claude/skills"),
+            (".claude/skills/x/SKILL.md", ".claude/skills"),
+            (".lwk/writer.lock", ".lwk/writer.lock"),
+            ("tmp/a", "tmp/"),
+        }
+        misses = {
+            (".lwk/memory/a.md", ".lwk/sandboxes/"),
+            ("harness/tool.py", "**/harness/tmp/"),
+            (".lwk/config.json", ".lwk/config.local.json"),
+            ("atmp/x", "tmp/"),
+            ("a/b.py", "*.pyc"),
+            (".lwk/records/T1/p1/order.json", ".lwk/views/"),
+        }
+        for rel, pat in hits:
+            self.assertTrue(match_pattern(rel, pat), f"{rel} 应命中 {pat}")
+        for rel, pat in misses:
+            self.assertFalse(match_pattern(rel, pat), f"{rel} 不应命中 {pat}")
+
+
+if __name__ == "__main__":
+    unittest.main()

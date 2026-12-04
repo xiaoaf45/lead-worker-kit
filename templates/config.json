@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 2,
+  "workspace": "${name}",
+  "profile": "${profile}",
+  "kit": {"submodule": "${kit_dir}", "ref": "${kit_ref}"},
+  "stateAnchor": null
+}
