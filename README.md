@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/xiaoaf45/lead-worker-kit/v2/docs/se
 python -X utf8 -c "import urllib.request as u;exec(u.urlopen('https://raw.githubusercontent.com/xiaoaf45/lead-worker-kit/v2/docs/setup.py').read())" F:\work\my-project
 ```
 
-Windows 上注意三点：命令名是 `python -X utf8`，没有 `python3`；进程替换 `<(...)` 对原生 Windows Python 不可用；PowerShell 5.1 与 cmd 不要在两条原生命令之间用管道传脚本（`irm | python`、`curl.exe | python` 都会把中文换成问号或直接语法错），脚本检测到这种损坏会在动盘之前报错。Git Bash 里可以用上面的 `curl … | python -X utf8 - <目标目录>`。
+Windows 上注意三点：命令名是 `python -X utf8`，没有 `python3`；进程替换 `<(...)` 对原生 Windows Python 不可用；PowerShell 5.1 与 cmd 不要在两条原生命令之间用管道传脚本（`irm | python`、`curl.exe | python` 都会把中文换成问号或直接语法错），脚本检测到这种损坏会在动盘之前报错（看到 `SyntaxError` 也是同一个原因）。Git Bash 里可以用上面的 `curl … | python -X utf8 - <目标目录>`。
 
 # 克隆已有工作区后：恢复技能链接与受管文件
 git submodule update --init
@@ -110,13 +110,22 @@ python -X utf8 lwk_v2/bin/lwk.py init
 
 工作区的忽略规则分两段：基础段归工作区所有，可自行增删；受管段由 `lwk sync` 维护，来自 `lwk/policy.py`，那里是口径的唯一真源。
 
+**换行规则**：换行转换会改变文件字节与哈希，LWK 生成的文件一律不做转换，规则写在 `.gitattributes` 里，有两种写法，由同一条规则决定：
+
+| 场景 | 写法 | 覆盖范围 |
+|---|---|---|
+| 凭空新建（工作区里只有 LWK 自己建的东西） | `* -text` | 全仓库 |
+| 接入已有项目 | 只列出 LWK 生成的文件（`.lwk/config.json`、`lwk-dispatch` 技能目录） | 仅这些文件 |
+
+接入已有项目时不能套用全仓库规则：Windows 上开着 `core.autocrlf=true` 的项目，原有的 CRLF 文件会在时间戳变化后显示为“已修改”，下次提交会把整个文件的行尾改掉。项目已有 `.gitattributes` 时原样保留，LWK 不碰。
+
 ## 仓库结构
 
 ```
 bin/lwk.py       命令入口
 docs/setup.py    一键接入脚本：从远端取来执行，建伞仓库、挂子模块、初始化并自检
 lwk/
-  policy.py      入库与忽略口径（唯一真源）
+  policy.py      入库与忽略口径（唯一真源）：忽略项、目录骨架、必备文件、换行规则
   render.py      模板渲染
   install.py     init / sync / doctor
   cli.py         命令行
@@ -133,6 +142,7 @@ tests/           测试
 - 套件所在的工作区优先：命令以绝对路径从别处调用时，定位到套件所在的工作区，而不是当前目录所在的工作区。要指向别的工作区，显式传 `--workspace`。
 - 不改动其他版本的工作区：`.lwk/config.json` 的 `schemaVersion` 不是 2 时，`init` 与 `sync` 在动盘之前直接拒绝。
 - 写文件先落临时文件再改名，改名遇占用则退避重试；内容不变不写。
+- 不改变项目原有的换行处理：全仓库不做换行转换只用于凭空新建的仓库；接入已有项目时只约束 LWK 生成的文件。
 - 技能只在 `.agents/skills` 维护。ZCode 直接读取该目录；`.claude/skills` 是给 Claude Code 用的链接。
 
 ## 开发

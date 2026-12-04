@@ -7,7 +7,7 @@
 | [README.md](README.md) | 两个仓库的分工、快速开始、命令、入库与忽略口径、仓库结构与设计约束 |
 | [bin/lwk.py](bin/lwk.py) · [lwk/__init__.py](lwk/__init__.py) | 命令入口；版本读取、路径与哈希小工具、工作区根探测 |
 | [docs/setup.py](docs/setup.py) | 一键接入脚本：从远端取来执行；凭空新建伞仓库、接入已有项目、克隆已有伞仓库 |
-| [lwk/policy.py](lwk/policy.py) | 工作区入库与忽略口径的唯一真源：受管忽略项、基础忽略项、目录骨架、必备文件 |
+| [lwk/policy.py](lwk/policy.py) | 工作区入库与忽略口径的唯一真源：受管忽略项、基础忽略项、目录骨架、必备文件、换行规则（凭空新建全仓库不转换，接入已有项目只约束 LWK 生成的文件） |
 | [lwk/render.py](lwk/render.py) | 读取 `templates/` 并按工作区配置渲染受管内容 |
 | [lwk/install.py](lwk/install.py) | `init`（建工作区）、`sync`（刷新受管文件与技能链接）、`doctor`（自检） |
 | [lwk/cli.py](lwk/cli.py) | 命令行解析与输出 |
@@ -19,5 +19,5 @@
 | [templates/skills/lwk-dispatch/SKILL.md](templates/skills/lwk-dispatch/SKILL.md) | 安装到工作区的调度技能模板 |
 | [memory/global_pitfalls.jsonl](memory/global_pitfalls.jsonl) · [GLOBAL_PITFALLS.md](memory/GLOBAL_PITFALLS.md) | 跨项目通用坑库（v1 格式，待迁移） |
 | [packs/](packs/) · [workflows/](workflows/) | v1 的可选角色包与批处理模板（去留待定） |
-| [tests/test_install.py](tests/test_install.py) · [tests/test_setup.py](tests/test_setup.py) | init / sync / doctor 行为测试（18 项）；一键接入脚本行为测试（11 项） |
+| [tests/test_install.py](tests/test_install.py) · [tests/test_setup.py](tests/test_setup.py) | init / sync / doctor 行为测试（21 项）；一键接入脚本行为测试（12 项） |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更记录 |
