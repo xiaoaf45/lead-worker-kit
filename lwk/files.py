@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import os
 import time
+import uuid
 from pathlib import Path
 
 REPLACE_ATTEMPTS = 10
+TMP_SUFFIX = ".lwktmp"
 
 
 def replace_with_retry(src: Path, dst: Path) -> None:
@@ -32,10 +34,20 @@ def write_bytes(path: Path, data: bytes) -> bool:
     except OSError:
         pass
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".lwktmp")
-    with tmp.open("wb") as f:
-        f.write(data)
-    replace_with_retry(tmp, path)
+    # 临时文件名带进程号与随机后缀：多个 worker 同时写同一个文件时各写各的临时文件，
+    # 不会打开同一个临时文件互相冲掉对方写了半截的内容。
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}{TMP_SUFFIX}")
+    try:
+        with tmp.open("wb") as f:
+            f.write(data)
+        replace_with_retry(tmp, path)
+    except BaseException:
+        # 写到一半或改名失败都不留临时文件；错误照常抛出。中断（KeyboardInterrupt）也要清理。
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
     return True
 
 

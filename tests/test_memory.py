@@ -6,20 +6,25 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import date, timedelta
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 KIT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT_ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import lwk.files as files  # noqa: E402
 import lwk.memory as mem  # noqa: E402
 from lwk import cli  # noqa: E402
 from lwk.install import doctor_workspace, init_workspace  # noqa: E402
@@ -613,6 +618,56 @@ class MemoryTests(unittest.TestCase):
             self.assertEqual(mem.render_card(c).encode("utf-8"), c.path.read_bytes(), f"{c.id} 读回再写出应逐字节一致")
         self.assertFalse((KIT_ROOT / "memory" / "global_pitfalls.jsonl").exists(), "v1 格式的真源已由卡片取代")
         self.assertNotIn("lwk status", cards[5].body, "点名 v1 命令的说法已换成 v2 的")
+
+    # ───────────────────────── 写入：临时文件 ─────────────────────────
+
+    def leftovers(self) -> list:
+        return [p.name for p in self.card_dir().iterdir() if p.name != "PIT-001.md"]
+
+    def test_temp_file_name_has_pid_and_random_suffix(self):
+        target = self.card_dir() / "PIT-001.md"
+        names = []
+        real_replace = files.replace_with_retry
+
+        def record(src: Path, dst: Path) -> None:
+            names.append(src.name)
+            real_replace(src, dst)
+
+        ids = [uuid.UUID("abcdef0123456789abcdef0123456789"), uuid.UUID("fedcba9876543210fedcba9876543210")]
+        with patch.object(files, "replace_with_retry", record), patch.object(files.uuid, "uuid4", side_effect=ids):
+            self.assertTrue(files.write_text(target, "第一版"))
+            self.assertTrue(files.write_text(target, "第二版"))
+        self.assertEqual(names, [f"PIT-001.md.{os.getpid()}.abcdef.lwktmp", f"PIT-001.md.{os.getpid()}.fedcba.lwktmp"])
+        self.assertEqual(target.read_text(encoding="utf-8"), "第二版")
+        self.assertEqual(self.leftovers(), [])
+
+    def test_failed_write_leaves_no_temp_file(self):
+        target = self.card_dir() / "PIT-001.md"
+        files.write_text(target, "原来的内容")
+        for boom in (PermissionError("目标被占用"), KeyboardInterrupt()):
+            with self.subTest(boom=type(boom).__name__), patch.object(files, "replace_with_retry", side_effect=boom):
+                with self.assertRaises(type(boom)):
+                    files.write_text(target, "新内容")
+            self.assertEqual(self.leftovers(), [], "写失败时不留临时文件")
+            self.assertEqual(target.read_text(encoding="utf-8"), "原来的内容", "写失败时原文件不动")
+
+    def test_concurrent_writers_do_not_trample_each_other(self):
+        target = self.card_dir() / "PIT-001.md"
+        payloads = [f"第 {i} 版。".encode("utf-8") * 200 for i in range(6)]
+        errors = []
+
+        def worker(data: bytes) -> None:
+            try:
+                for _ in range(10):
+                    files.write_bytes(target, data)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(repr(exc))
+
+        with ThreadPoolExecutor(max_workers=len(payloads)) as pool:
+            list(pool.map(worker, payloads))
+        self.assertEqual(errors, [], "多个 worker 同时写同一个文件不该报错")
+        self.assertIn(target.read_bytes(), payloads, "最终内容是某一版的完整内容，不是两版拼起来的半成品")
+        self.assertEqual(self.leftovers(), [])
 
 
 if __name__ == "__main__":
