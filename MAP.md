@@ -4,20 +4,22 @@
 
 | 路径 | 内容 |
 |---|---|
-| [README.md](README.md) | 它是什么、现状与路线（五个阶段）、两个仓库的分工、快速开始（按场景）、日常命令、发现套件问题就修、入库与忽略口径、仓库结构与设计约束 |
+| [README.md](README.md) | 它是什么、现状与路线（五个阶段）、两个仓库的分工、快速开始（按场景）、日常命令、发现套件问题就修、记忆、入库与忽略口径、仓库结构与设计约束 |
 | [bin/lwk.py](bin/lwk.py) · [lwk/__init__.py](lwk/__init__.py) | 命令入口；版本读取、路径与哈希小工具、工作区根探测 |
 | [docs/setup.py](docs/setup.py) | 一键接入脚本：从远端取来执行；凭空新建伞仓库、接入已有项目、克隆已有伞仓库 |
 | [lwk/policy.py](lwk/policy.py) | 工作区入库与忽略口径的唯一真源：受管忽略项、基础忽略项、目录骨架、必备文件、换行规则（凭空新建全仓库不转换，接入已有项目只约束 LWK 生成的文件） |
 | [lwk/render.py](lwk/render.py) | 读取 `templates/` 并按工作区配置渲染受管内容 |
 | [lwk/install.py](lwk/install.py) | `init`（建工作区）、`sync`（刷新受管文件与技能链接）、`doctor`（自检） |
-| [lwk/cli.py](lwk/cli.py) | 命令行解析与输出 |
+| [lwk/files.py](lwk/files.py) | 写文件的统一做法：内容不变不写，先落临时文件再改名，改名遇占用退避重试 |
+| [lwk/memory.py](lwk/memory.py) | 项目记忆：卡片的读写、核对与召回（常驻协议、坑卡、决策；`recall` 先按阶段再按触发词） |
+| [lwk/cli.py](lwk/cli.py) | 命令行解析与输出（含 `memory` 命令组） |
 | [templates/agents.md](templates/agents.md) | 工作区协作规范通用段（提交规范、任务管理、目录与数据规范、临时文件、项目派单约定占位） |
 | [templates/agents_lwk_section.md](templates/agents_lwk_section.md) | AGENTS.md 的 LWK 托管段：套件、就地修复套件的规程（四步）、技能、入库口径、提交前自检 |
 | [templates/claude.md](templates/claude.md) | CLAUDE.md 入口桥接 |
 | [templates/map.md](templates/map.md) | 工作区地图初稿 |
 | [templates/config.json](templates/config.json) | `.lwk/config.json` 初稿 |
 | [templates/skills/lwk-dispatch/SKILL.md](templates/skills/lwk-dispatch/SKILL.md) | 安装到工作区的派单与执行规程（技能模板）：铁律、Lead 派单、worker 执行与交件、记忆闭环 |
-| [memory/global_pitfalls.jsonl](memory/global_pitfalls.jsonl) · [GLOBAL_PITFALLS.md](memory/GLOBAL_PITFALLS.md) | 跨项目通用坑库（v1 格式，待迁移） |
+| [memory/cards/](memory/cards/) | 跨项目通用坑卡 `GPIT-001…008`，由 v1 的 `global_pitfalls.jsonl` 迁来；召回时一并参与，工作区里只读 |
 | [packs/](packs/) · [workflows/](workflows/) | v1 的可选角色包与批处理模板（去留待定） |
-| [tests/test_install.py](tests/test_install.py) · [tests/test_setup.py](tests/test_setup.py) | init / sync / doctor 行为测试（24 项）；一键接入脚本行为测试（12 项） |
+| [tests/test_install.py](tests/test_install.py) · [tests/test_setup.py](tests/test_setup.py) · [tests/test_memory.py](tests/test_memory.py) | init / sync / doctor 行为测试（24 项）；一键接入脚本行为测试（12 项）；项目记忆行为测试（23 项） |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更记录 |

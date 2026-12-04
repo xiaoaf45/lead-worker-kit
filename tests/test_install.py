@@ -125,6 +125,9 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("推送前先经用户确认", agents, "推送套件分支前要先经用户确认")
         self.assertNotIn("只读", agents[agents.index(AGENTS_BEGIN):], "托管段不再把套件写成只读")
         self.assertIn("规程见 `.agents/skills/lwk-dispatch`", agents, "托管段指向派单与执行规程")
+        cli_prefix = "python -X utf8 lwk_v2/bin/lwk.py"
+        self.assertIn(f"{cli_prefix} memory recall --stage", agents, "托管段写明对齐时先召回")
+        self.assertIn(f"{cli_prefix} memory add", agents, "托管段写明做出决定或踩坑当场写卡")
 
         skill = (self.ws / SKILL_REL).read_text(encoding="utf-8")
         self.assertIn("## 2 Lead：派单", skill)

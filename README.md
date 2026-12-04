@@ -9,12 +9,12 @@ LWK 是给“一个 Lead 带多个 worker 干活”的 git 工作区用的套件
 | 阶段 | 做什么 | 状态 |
 |---|---|---|
 | 1 搭框架 | 建工作区、同步受管文件、自检；一键接入脚本；入库与忽略口径 | 已完成 |
-| 2 重做存储 | 记忆一卡一文件并带阶段与范围；派单记录按包归档，去掉单文件状态；补“被取代”“已放弃”状态；收件防重 | 未开始 |
+| 2 重做存储 | 记忆一卡一文件并带阶段与范围；派单记录按包归档，去掉单文件状态；补“被取代”“已放弃”状态；收件防重 | 进行中（记忆的存储与读写已接入） |
 | 3 闭合记忆 | 收件带出候选；候选分桶与批量裁定；常驻协议与阶段坑卡分离；召回先按阶段再词面 | 未开始 |
 | 4 补约束 | 输入限在工作区内、写入保护名单、异构执行器按宿主目标核验、未声明写入检测 | 未开始 |
 | 5 迁移 | 把 v1 工作区迁到 v2 | 未开始 |
 
-**现在能用的**：`init`、`sync`、`doctor`、`version` 四个命令，以及一键接入脚本。派单、收件与记忆引擎在阶段 2–3 移植；在那之前，不要按 v1 的用法运行 `pack`、`accept`、`inbox`。
+**现在能用的**：`init`、`sync`、`doctor`、`version`，`memory` 命令组（见「记忆」），以及一键接入脚本。派单与收件引擎在阶段 2–3 移植；在那之前，不要按 v1 的用法运行 `pack`、`accept`、`inbox`。
 
 ## 两个仓库
 
@@ -85,13 +85,15 @@ Windows 上注意三点：命令名是 `python -X utf8`，没有 `python3`；进
 | `sync` | 按当前套件版本刷新受管文件与技能链接。幂等，再次运行不改任何内容 |
 | `doctor` | 自检。失败项让命令以非零退出，提醒项不影响 |
 | `version` | 输出版本 |
+| `memory` | 项目记忆：`add`、`list`、`show`、`edit`、`retire`、`recall`，见「记忆」 |
 
-`doctor` 核对四类事：
+`doctor` 核对五类事：
 
 1. 套件子模块已检出、没有未提交的修改、没有被 `.gitignore` 忽略（多出的未跟踪文件只提醒）；套件的提交均已推送、当前分支不落后上游（有遗漏时提醒）。
 2. `.claude/skills` 是指向 `.agents/skills` 的链接。
 3. 受管文件（AGENTS.md 的 LWK 托管段、CLAUDE.md、.gitignore 受管块、lwk-dispatch 技能）与套件一致。
 4. 没有“该忽略却被跟踪”的文件；必备文件已提交；任务档案已登记到 MAP.md。
+5. 记忆卡读得出，编号与取代关系对得上（见「记忆」）。
 
 **更新套件**（套件远端有新提交，本工作区只是取用）：
 
@@ -129,6 +131,58 @@ git commit -m "chore: 套件子模块移到 <提交号>（<摘要>）"
 
 两步不能省：第 1 步不取最新，会改在过时的版本上；第 3 步不推送，工作区的子模块指针就指向远端没有的提交，别人克隆不了。用户尚未确认推送时，提交留在本地并如实报告，在推送完成前不要把工作区推送到远端。`doctor` 会提醒这些情况：套件有未提交的修改判失败，有未推送的提交或分支落后上游则提醒。
 
+## 记忆
+
+记忆是工作区里的卡片，`.lwk/memory/` 下一卡一文件，随工作区入库。它起作用靠五个动作，规程在 `lwk-dispatch` 技能第 4 节：对齐时召回、派单时注入、收件时裁定、决定时即写、重复就变硬检查。现在读写与召回已可用；派单时注入、收件时核销随派单引擎接入。
+
+| 类型 | 编号 | 放什么 |
+|---|---|---|
+| 常驻协议 | `PRO-001` | 每次对齐都要读的硬规矩。条数有上限（12 条），多了每次对齐读不完 |
+| 坑卡 | `PIT-001` | 踩过的坑：现象、原因、做法。带适用阶段与触发词 |
+| 决策 | `DEC-001` | 定了什么、依据什么、取代了哪张 |
+
+套件自带跨项目的通用坑卡（`memory/cards/`，编号 `GPIT-001`），召回时一并参与，在工作区里只读。
+
+卡片是带一段 front matter 的 Markdown。front matter 每行 `键: 值`，列表用逗号分隔，不用 YAML 的嵌套，所以只用标准库就能读写，人也能直接改：
+
+```markdown
+---
+id: PIT-001
+kind: pitfall
+title: 克隆后技能链接是断的
+status: active
+stage: S3, S4
+keywords: 克隆, 链接, 子模块
+created: 2026-12-04
+updated: 2026-12-04
+---
+
+## 现象
+
+出了什么事，怎么发现的。
+
+## 原因
+
+为什么会这样。
+
+## 做法
+
+下次怎么做，做到哪一步算落实。
+```
+
+| 命令 | 作用 |
+|---|---|
+| `memory add --kind pitfall --title "…" [--stage S3,S4] [--keywords a,b] [--supersedes 旧编号]` | 新增。正文用 `--body` 或 `--body-file` 给；不给就写入按类型的小节骨架，`doctor` 会提醒没填 |
+| `memory list [--kind] [--stage] [--origin project] [--all]` | 列出。默认只列生效中的 |
+| `memory recall [--stage S3] [--query 词…]` | 召回。先按阶段筛，再按触发词、标题、正文匹配，每张卡说明为什么被召回 |
+| `memory show PIT-001` | 看全文 |
+| `memory edit PIT-001 [--title] [--stage] [--keywords] [--body-file]` | 改 |
+| `memory retire PIT-001 [--note "…"]` | 退役，说明记进正文 |
+
+什么时候用：开始一轮工作，先 `recall` 当前阶段；做出会影响后续工作的决定，当场 `add --kind decision`；踩了坑，当场 `add --kind pitfall`；收件带回的候选，当场入库或写明不采纳的理由，不积压。
+
+`doctor` 核对卡片：读不出、编号重复或与文件名不一致、取代关系对不上，判失败；正文还是模板、常驻协议超过上限，提醒。读不出的卡不挡 `list` 与 `recall`，会被跳过并单独报出来。
+
 ## 入库与忽略
 
 归类标准：入库的是人的决定（规范、技能、记忆卡）、只增不改的证据（派单记录）和重建所需的配置；忽略的是每条命令都会改写的、能重建的、体积大的过程文件。
@@ -141,7 +195,8 @@ git commit -m "chore: 套件子模块移到 <提交号>（<摘要>）"
 | `lwk_v2/` | 套件子模块（只记录指针） |
 | `.agents/skills/**` | 技能唯一维护源 |
 | `.lwk/config.json` | 配置 |
-| `.lwk/memory/**` `.lwk/inbox.jsonl` `.lwk/records/**` | 项目记忆、候选池、派单记录（引擎接入后写入） |
+| `.lwk/memory/**` | 项目记忆：常驻协议、坑卡、决策，一卡一文件 |
+| `.lwk/inbox.jsonl` `.lwk/records/**` | 候选池、派单记录（引擎接入后写入） |
 | `doc/**` `task/**` `harness/**` 及项目目录 | 文档、任务档案、工具、项目内容 |
 
 **工作区仓库，忽略：**
@@ -179,9 +234,11 @@ lwk/
   policy.py      入库与忽略口径（唯一真源）：忽略项、目录骨架、必备文件、换行规则
   render.py      模板渲染
   install.py     init / sync / doctor
+  files.py       写文件的统一做法：内容不变不写，先落临时文件再改名
+  memory.py      项目记忆：卡片读写、核对与召回
   cli.py         命令行
 templates/       工作区模板：协作规范通用段、LWK 托管段、CLAUDE.md、MAP.md、配置、调度技能
-memory/          跨项目通用坑库（v1 格式，待迁移为一卡一文件）
+memory/cards/    跨项目通用坑卡（GPIT-001 起），召回时一并参与，工作区里只读
 packs/ workflows/  v1 的可选角色包与批处理模板（去留待定，v2 引擎尚未使用）
 tests/           测试
 ```
@@ -199,7 +256,7 @@ tests/           测试
 ## 开发
 
 ```bash
-python -X utf8 -m py_compile bin/lwk.py lwk/__init__.py lwk/policy.py lwk/render.py lwk/install.py lwk/cli.py docs/setup.py tests/test_install.py tests/test_setup.py
+python -X utf8 -m py_compile bin/lwk.py lwk/__init__.py lwk/policy.py lwk/render.py lwk/files.py lwk/memory.py lwk/install.py lwk/cli.py docs/setup.py tests/test_install.py tests/test_setup.py tests/test_memory.py
 python -X utf8 -m unittest discover -s tests -v
 ```
 
