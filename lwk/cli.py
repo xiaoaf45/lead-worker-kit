@@ -81,7 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--tier", required=True, choices=sorted(TIERS), help="体量：S 单点快修、M 模块级、L 跨模块")
     pc.add_argument("--role", required=True, help="执行角色，如 builder、challenger")
     pc.add_argument("--goal", required=True, help="目标与验收判据")
-    pc.add_argument("--allow", required=True, help="写入范围白名单，逗号分隔的 glob")
+    pc.add_argument("--allow", required=True, help="写入范围白名单，逗号分隔的 glob；子模块里的改动按子模块内部的文件路径判定")
     pc.add_argument("--inputs", default="", help="只读输入，逗号分隔；冻结为路径加 SHA256")
     pc.add_argument("--stage", default="", help="按阶段召回记忆")
     pc.add_argument("--query", nargs="*", default=[], help="按关键词召回记忆")

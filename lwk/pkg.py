@@ -266,33 +266,42 @@ def activate(ws: Path, pkg_id: Optional[str], clear: bool = False) -> str:
 # ───────────────────────── 核查 ─────────────────────────
 
 
-def _collect_changes(ws: Path, base: str) -> List[str]:
-    """包基准以来全部改动：工作树状态（含未跟踪）∪ 与基准提交的 diff（含已提交的改动）。POSIX 相对路径。
-
-    改名（R／C）条目的新路径与原路径都算改动：只看新路径会漏掉“把白名单外的文件改名挪进白名单”的逃逸。
-    """
-    out: List[str] = []
-
-    def run(*args: str) -> str:
+def _git(ws: Path, *args: str) -> Tuple[int, str]:
+    """在仓库里跑 git，返回（退出码, 输出）。git 跑不起来按失败处理。"""
+    try:
         res = subprocess.run(
             ["git", "-C", str(ws), *args], capture_output=True, text=True, encoding="utf-8", errors="replace"
         )
-        return res.stdout if res.returncode == 0 else ""
+    except OSError:
+        return 1, ""
+    return res.returncode, res.stdout
 
-    tokens = run("status", "--porcelain", "--untracked-files=all", "-z").split("\0")
+
+def _status_paths(porcelain_z: str) -> List[str]:
+    """`git status --porcelain -z` 输出里的路径。改名（R／C）条目的新路径与原路径都算：
+    只看新路径会漏掉“把白名单外的文件改名挪进白名单”的逃逸。"""
+    out: List[str] = []
+    tokens = porcelain_z.split("\0")
     i = 0
     while i < len(tokens):
         token = tokens[i]
-        if not token:
-            i += 1
-            continue
-        out.append(norm_posix(token[3:]))
-        if token[0] in "RC" and i + 1 < len(tokens):  # 改名条目后面跟原路径，一并算改动
-            out.append(norm_posix(tokens[i + 1]))
-            i += 1
+        if token:
+            out.append(norm_posix(token[3:]))
+            if token[0] in "RC" and i + 1 < len(tokens):  # 改名条目后面跟原路径
+                out.append(norm_posix(tokens[i + 1]))
+                i += 1
         i += 1
+    return out
+
+
+def _collect_changes(ws: Path, base: str) -> List[str]:
+    """包基准以来全部改动：工作树状态（含未跟踪）∪ 与基准提交的 diff（含已提交的改动）。POSIX 相对路径。
+
+    新增、修改、删除、改名都算。子模块在状态里只是一行指针（路径即子模块目录），由 _check_changes 另行展开。
+    """
+    out = _status_paths(_git(ws, "status", "--porcelain", "--untracked-files=all", "-z")[1])
     if base:
-        out += [norm_posix(p) for p in run("diff", "--name-only", "-z", base).split("\0") if p]
+        out += [norm_posix(p) for p in _git(ws, "diff", "--name-only", "-z", base)[1].split("\0") if p]
     seen: List[str] = []
     for p in out:
         if p and p not in seen:
@@ -300,20 +309,63 @@ def _collect_changes(ws: Path, base: str) -> List[str]:
     return seen
 
 
+def _gitlinks_at(ws: Path, base: str) -> Dict[str, str]:
+    """基准提交（没有就取 HEAD）里登记的子模块：{路径: 指针提交}。"""
+    code, out = _git(ws, "ls-tree", "-r", "-z", base or "HEAD")
+    links: Dict[str, str] = {}
+    for entry in out.split("\0") if code == 0 else ():
+        head, _, path = entry.partition("\t")
+        fields = head.split()
+        if len(fields) == 3 and fields[0] == "160000" and path:
+            links[path] = fields[2]
+    return links
+
+
+def _submodule_changes(ws: Path, sub: str, pointer: str) -> Optional[List[str]]:
+    """子模块里自基准指针以来的改动（含工作树的未提交与未跟踪），换成工作区相对路径；运行态不算。
+
+    子模块目录不可用、基准指针对不上时返回 None：调用方保留子模块条目本身，宁可误报不可漏报。
+    """
+    root = ws / sub
+    if not (root / ".git").exists():
+        return None
+    code, diff = _git(root, "diff", "--name-only", "-z", pointer) if pointer else (0, "")
+    if code != 0:
+        return None
+    inner = _status_paths(_git(root, "status", "--porcelain", "--untracked-files=all", "-z")[1])
+    inner += [p for p in diff.split("\0") if p]
+    return [norm_posix(f"{sub}/{p}") for p in inner if p and not runtime_violation(p)]
+
+
 def _check_changes(ws: Path, meta: Dict[str, Any]) -> Tuple[str, str]:
     pkg_prefix = f"{RECORDS_DIR}/{meta['id']}/"  # 只豁免当前包自己的目录；别的包不豁免
     globs = [str(g) for g in meta.get("allowedWriteGlobs") or []]
+    base = str(meta.get("baseCommit") or "")
+    links: Optional[Dict[str, str]] = None  # 遇到子模块条目才去查
+
+    def allowed(path: str) -> bool:
+        return any(glob_match(path, g) for g in globs)
+
     bad: List[str] = []
-    for raw in _collect_changes(ws, str(meta.get("baseCommit") or "")):
+    for raw in _collect_changes(ws, base):
         if raw == INBOX_EXEMPT or raw.startswith(pkg_prefix) or runtime_violation(raw):
             continue  # 候选池、包自身目录与运行态不在越界判定之内
-        if any(glob_match(raw, g) for g in globs):
+        if allowed(raw):
             continue
+        if links is None:
+            links = _gitlinks_at(ws, base)
+        if raw in links:
+            # 子模块条目（指针移动，或里面有未提交的改动）按子模块内部的文件判定：
+            # 白名单写 lwk_v2/** 管的是里面的文件，不是这一行指针。
+            inner = _submodule_changes(ws, raw, links[raw])
+            if inner is not None:
+                bad += [p for p in inner if not allowed(p)]
+                continue
         bad.append(raw)
     if bad:
         shown = "、".join(bad[:6]) + ("…" if len(bad) > 6 else "")
         return "fail", f"{len(bad)} 处改动越界（包 {meta['id']}）：{shown}。授权白名单：{'、'.join(globs)}"
-    return "ok", "实际改动全部落在授权白名单内" + (f"（基准 {str(meta.get('baseCommit'))[:8]}）" if meta.get("baseCommit") else "")
+    return "ok", "实际改动全部落在授权白名单内" + (f"（基准 {base[:8]}）" if base else "")
 
 
 def _check_receipt(ws: Path, meta: Dict[str, Any], receipt_override: str) -> Tuple[str, str, str]:

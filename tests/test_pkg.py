@@ -33,9 +33,9 @@ def set_section(text: str, heading: str, content: str) -> str:
     return pattern.sub(lambda m: m.group(1) + content, text)
 
 
-def git_in(cwd: Path, *args: str) -> str:
+def git_in(cwd: Path, *args: str, extra: tuple = ()) -> str:
     res = subprocess.run(
-        ["git", *GIT_IDENTITY, *args], cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace"
+        ["git", *GIT_IDENTITY, *extra, *args], cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace"
     )
     return res.stdout
 
@@ -221,6 +221,47 @@ class PkgTests(unittest.TestCase):
         self.assertEqual(changes["status"], "fail")
         self.assertIn("src/w.py", changes["detail"], "基准之后的提交也算改动")
         self.assertIn("src/a.py", changes["detail"])
+
+    def test_check_counts_deletions(self):
+        """删除也是改动：删白名单外的文件照拦（提交之后仍然算），删白名单内的放行。"""
+
+        def changes() -> dict:
+            return next(c for c in pkg.check_pkg(self.ws, PKG)["checks"] if c["name"] == "changes")
+
+        self.create()
+        (self.ws / "doc/a.md").unlink()  # 白名单内的删除
+        self.assertEqual(changes()["status"], "ok")
+        (self.ws / "src/a.py").unlink()  # 白名单外的删除
+        self.assertEqual(changes()["status"], "fail")
+        self.assertIn("src/a.py", changes()["detail"])
+        git_in(self.ws, "commit", "-q", "-am", "删除后提交")
+        self.assertIn("src/a.py", changes()["detail"], "提交之后仍是基准以来的改动")
+
+    def test_check_looks_inside_submodules(self):
+        """子模块条目按子模块内部的文件判定：白名单 lwk_v2/lwk/** 管的是里面的文件，不是那一行指针。"""
+        inner = Path(self._tmp.name) / "inner"
+        (inner / "lwk").mkdir(parents=True)
+        (inner / "lwk" / "a.py").write_text("print(1)\n", encoding="utf-8")
+        (inner / "README.md").write_text("# inner\n", encoding="utf-8")
+        git_in(inner, "init", "-b", "main")
+        git_in(inner, "add", "-A")
+        git_in(inner, "commit", "-q", "-m", "init")
+        git_in(self.ws, "submodule", "add", str(inner), "lwk_v2", extra=("-c", "protocol.file.allow=always"))
+        git_in(self.ws, "commit", "-q", "-m", "挂子模块")
+        self.create(allow=["lwk_v2/lwk/**"])
+
+        def changes(pkg_id: str = PKG) -> dict:
+            return next(c for c in pkg.check_pkg(self.ws, pkg_id)["checks"] if c["name"] == "changes")
+
+        (self.ws / "lwk_v2" / "lwk" / "a.py").write_text("print(2)\n", encoding="utf-8")  # 子模块里未提交，白名单内
+        self.assertEqual(changes()["status"], "ok", changes()["detail"])
+        (self.ws / "lwk_v2" / "README.md").write_text("# changed\n", encoding="utf-8")  # 子模块里白名单外的文件
+        self.assertEqual(changes()["status"], "fail")
+        self.assertIn("lwk_v2/README.md", changes()["detail"])
+        git_in(self.ws / "lwk_v2", "commit", "-q", "-am", "子模块里提交")  # 指针移动：已提交的改动同样按内部文件判定
+        self.create("pkg-t2", tier="S", role="builder", goal="x", allow=["lwk_v2/lwk/**"])
+        self.assertIn("lwk_v2/README.md", changes("pkg-t2")["detail"])
+        self.assertNotIn("lwk_v2/lwk/a.py", changes("pkg-t2")["detail"])
 
     def test_check_exemptions_are_tight(self):
         """中期评审裁定：只豁免当前包目录、候选池与运行态；记忆卡与别的包都要在白名单内。"""
