@@ -10,6 +10,7 @@ tests/.work/
 # 打包产物
 dist/
 build/
+*.egg-info/
 
 # 运行态：套件仓库不保存任何工作区的记忆、状态或记录
 .lwk/
