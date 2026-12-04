@@ -14,7 +14,7 @@ LWK 是给“一个 Lead 带多个 worker 干活”的 git 工作区用的套件
 | 4 补约束 | 输入限在工作区内、写入保护名单、异构执行器按宿主目标核验、未声明写入检测 | 未开始 |
 | 5 迁移 | 把 v1 工作区迁到 v2 | 未开始 |
 
-**现在能用的**：`init`、`sync`、`doctor`、`version`，`memory` 命令组（见「记忆」），`pkg`／`status`／`inbox` 派单闭环（见 `lwk pkg --help` 与 `.agents/skills/lwk-dispatch` 技能），`adapter`／`hook` 多宿主接入（见 [docs/ADAPTER_GUIDE.md](docs/ADAPTER_GUIDE.md)），以及一键接入脚本。
+**现在能用的**：`init`、`sync`、`doctor`、`version`，`memory` 命令组（见「记忆」），`pkg`／`status`／`inbox` 派单闭环（见 `lwk pkg --help` 与 `.agents/skills/lwk-dispatch` 技能），`adapter`／`hook` 多宿主接入（见 [docs/ADAPTER_GUIDE.md](docs/ADAPTER_GUIDE.md)），一键接入脚本，以及 `pipx`／`uv tool` 全局安装（`minimal`／`workspace` 双 profile）。
 
 ## 两个仓库
 
@@ -71,6 +71,14 @@ mkdir <工作区目录> && cd <工作区目录>
 git init -b main
 git submodule add -b v2 https://github.com/xiaoaf45/lead-worker-kit.git lwk_v2
 python -X utf8 lwk_v2/bin/lwk.py init
+```
+
+**全局安装（不建子模块，接入已有项目零侵入）：**
+
+```bash
+pipx install lead-worker-kit        # 或 uv tool install lead-worker-kit
+lwk init --mode global --profile minimal --target <已有项目目录>
+# minimal 零目录、不强制 MAP.md；要完整伞仓库骨架用 --profile workspace（generic 是它的别名）
 ```
 
 Windows 上注意三点：命令名是 `python -X utf8`，没有 `python3`；进程替换 `<(...)` 对原生 Windows Python 不可用；PowerShell 5.1 与 cmd 不要在两条原生命令之间用管道传脚本（`irm | python`、`curl.exe | python` 都会把中文换成问号或直接语法错），脚本检测到这种损坏会在动盘之前报错（看到 `SyntaxError` 也是同一个原因）。Git Bash 里可以用 `curl … | python -X utf8 - <目标目录>`。

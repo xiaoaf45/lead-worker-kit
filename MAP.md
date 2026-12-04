@@ -6,7 +6,8 @@
 |---|---|
 | [README.md](README.md) | 它是什么、现状与路线（五个阶段）、两个仓库的分工、快速开始（按场景）、日常命令、发现套件问题就修、记忆、入库与忽略口径、仓库结构与设计约束 |
 | [bin/lwk.py](bin/lwk.py) · [lwk/__init__.py](lwk/__init__.py) | 命令入口；版本读取、路径与哈希小工具、工作区根探测 |
-| [docs/setup.py](docs/setup.py) | 一键接入脚本：从远端取来执行；凭空新建伞仓库、接入已有项目、克隆已有伞仓库 |
+| [pyproject.toml](pyproject.toml) | 零依赖打包：pipx／uv 全局安装产出 `lwk` 命令；运行资产装到 share 目录，`lwk.assets_root()` 回退解析 |
+| [docs/setup.py](docs/setup.py) | 一键接入脚本：从远端取来执行；凭空新建伞仓库、接入已有项目（`--mode`／`--profile`／`--harness`／`--enable-hooks`）、克隆已有伞仓库 |
 | [docs/ADAPTER_GUIDE.md](docs/ADAPTER_GUIDE.md) | 新增一个宿主适配器的 10 分钟指南：四步清单、最小骨架、标准事件与裁决的字段对照、契约测试 |
 | [lwk/policy.py](lwk/policy.py) | 工作区入库与忽略口径的唯一真源：受管忽略项、基础忽略项、目录骨架、必备文件、安装方式（`installMode`，旧配置按是否记了套件子模块推断）、换行规则（凭空新建全仓库不转换，接入已有项目只约束 LWK 生成的文件） |
 | [lwk/render.py](lwk/render.py) | 读取 `templates/` 并按工作区配置渲染受管内容（命令按安装方式渲染） |
@@ -23,6 +24,8 @@
 | [templates/config.json](templates/config.json) | `.lwk/config.json` 初稿 |
 | [templates/skills/lwk-dispatch/SKILL.md](templates/skills/lwk-dispatch/SKILL.md) | 安装到工作区的派单与执行规程（技能模板）：铁律、Lead 派单、worker 执行与交件、记忆的六个动作、接入命令之前怎么用 |
 | [memory/cards/](memory/cards/) | 跨项目通用坑卡 `GPIT-001…008`，由 v1 的 `global_pitfalls.jsonl` 迁来；召回时一并参与，工作区里只读 |
-| [packs/](packs/) · [workflows/](workflows/) | v1 的可选角色包与批处理模板（去留待定） |
-| [tests/test_install.py](tests/test_install.py) · [tests/test_setup.py](tests/test_setup.py) · [tests/test_memory.py](tests/test_memory.py) · [tests/test_adapters.py](tests/test_adapters.py) · [tests/test_hooks.py](tests/test_hooks.py) · [tests/test_pkg.py](tests/test_pkg.py) | init / sync / doctor 行为测试（31 项）；一键接入脚本行为测试（12 项）；项目记忆行为测试（44 项）；适配器契约与协议测试（23 项）；Hook 内核测试（33 项）；派单引擎测试（15 项） |
+| [packs/core/](packs/core/) | 对齐 v2 命令闭环的四元角色（lead／builder／challenger／integrator） |
+| [docs/legacy-packs/](docs/legacy-packs/) | v1 的 20 个细分角色存档（仅作灵感参考，非活跃契约） |
+| [workflows/](workflows/) | 内环批处理工作流模板（`.js` 与 `.py` 双运行时）：高扇出采集与全分母核查，`agent()` 支持 `model`／`typeName` 调档位 |
+| [tests/test_install.py](tests/test_install.py) · [tests/test_setup.py](tests/test_setup.py) · [tests/test_memory.py](tests/test_memory.py) · [tests/test_adapters.py](tests/test_adapters.py) · [tests/test_hooks.py](tests/test_hooks.py) · [tests/test_pkg.py](tests/test_pkg.py) | init / sync / doctor 行为测试（37 项）；一键接入脚本行为测试（13 项）；项目记忆行为测试（44 项）；适配器契约与协议测试（24 项）；Hook 内核测试（33 项）；派单引擎测试（16 项） |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更记录 |
