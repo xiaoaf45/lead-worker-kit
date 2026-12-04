@@ -73,10 +73,37 @@ python -X utf8 lwk_v2/bin/lwk.py init
 
 `doctor` 核对四类事：
 
-1. 套件子模块已检出、已跟踪的文件没有被改动、没有被 `.gitignore` 忽略（多出的未跟踪文件只提醒）。
+1. 套件子模块已检出、没有未提交的修改、没有被 `.gitignore` 忽略（多出的未跟踪文件只提醒）；套件的提交均已推送、当前分支不落后上游（有遗漏时提醒）。
 2. `.claude/skills` 是指向 `.agents/skills` 的链接。
 3. 受管文件（AGENTS.md 的 LWK 托管段、CLAUDE.md、.gitignore 受管块、lwk-dispatch 技能）与套件一致。
 4. 没有“该忽略却被跟踪”的文件；必备文件已提交；任务档案已登记到 MAP.md。
+
+## 发现套件问题就修
+
+套件不是只读的。Lead 在工作区里发现套件的缺陷、缺口或说明与实际不符，当场在工作区的子模块里修复，不在工作区里打补丁绕过去。修在套件里，所有工作区一起受益。规程随 `lwk sync` 写进各工作区 `AGENTS.md` 的 LWK 托管段，步骤：
+
+```bash
+# 1. 切到套件分支并取最新。子模块平时停在游离 HEAD 上，本地分支可能落后很多
+git -C lwk_v2 switch v2 && git -C lwk_v2 pull --ff-only
+
+# 2. 在 lwk_v2/ 里修：补测试，更新 CHANGELOG.md，验证
+cd lwk_v2
+python -X utf8 -m py_compile <改动的文件>
+python -X utf8 -m unittest discover -s tests
+cd ..
+
+# 3. 在套件仓库提交并推送
+git -C lwk_v2 commit -am "fix: <摘要>"
+git -C lwk_v2 push origin v2
+
+# 4. 回到工作区收尾：刷新受管文件，自检，把子模块指针与受管文件一并提交
+python -X utf8 lwk_v2/bin/lwk.py sync
+python -X utf8 lwk_v2/bin/lwk.py doctor
+git add lwk_v2 <变动的受管文件>
+git commit -m "chore: 套件子模块移到 <提交号>（<摘要>）"
+```
+
+两步不能省：第 1 步不取最新，会改在过时的版本上；第 3 步不推送，工作区的子模块指针就指向远端没有的提交，别人克隆不了。`doctor` 会提醒这两种情况：套件有未提交的修改判失败，有未推送的提交或分支落后上游则提醒。
 
 ## 入库与忽略
 
@@ -138,7 +165,7 @@ tests/           测试
 ## 设计约束
 
 - 不写项目专属的路径、词汇或模型名；项目约定一律由工作区 `AGENTS.md` 的「项目派单约定」承载。
-- 套件目录对工作区只读：不在子模块里写任何文件；要改套件，在本仓库改并提交，再更新子模块指针。
+- 套件在工作区里就地修复：Lead 发现套件问题，在该工作区的子模块里修，验证、提交并推送到套件远端，再提交工作区的子模块指针。子模块里只放套件自己的改动。
 - 套件所在的工作区优先：命令以绝对路径从别处调用时，定位到套件所在的工作区，而不是当前目录所在的工作区。要指向别的工作区，显式传 `--workspace`。
 - 不改动其他版本的工作区：`.lwk/config.json` 的 `schemaVersion` 不是 2 时，`init` 与 `sync` 在动盘之前直接拒绝。
 - 写文件先落临时文件再改名，改名遇占用则退避重试；内容不变不写。
