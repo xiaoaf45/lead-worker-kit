@@ -424,6 +424,60 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(cfg["kit"]["submodule"], "kit")
         self.assertIn("python -X utf8 kit/bin/lwk.py", (ws2 / "AGENTS.md").read_text(encoding="utf-8"))
 
+    OTHER_SUBMODULE = '[submodule "other"]\n\tpath = vendor/other\n\turl = https://example.invalid/other.git\n\tbranch = main\n'
+
+    def test_doctor_reads_the_kit_entry_among_several_submodules(self):
+        """工作区里有多个子模块时，按套件目录取 .gitmodules 里对应的条目，别的子模块的地址、分支、路径都不算到套件头上。"""
+        gm = self.ws / ".gitmodules"
+        original = gm.read_text(encoding="utf-8")
+        self.assertIn("branch = v2", original)
+
+        gm.write_text(original + self.OTHER_SUBMODULE, encoding="utf-8")  # 别的子模块排在套件之后
+        st = self.statuses()
+        self.assertNotIn("kit:ref", st, "别的子模块跟踪 main，不是套件在跟踪")
+        self.assertEqual(st["kit:url"], "warn", "套件地址是本机路径，提醒的是套件")
+        self.assertNotIn("kit:ignored", st)
+        entries = install.read_gitmodules(self.ws)
+        self.assertEqual(
+            {k: {f: v[f] for f in ("name", "branch", "path")} for k, v in entries.items()},
+            {
+                "lwk_v2": {"name": "lwk_v2", "branch": "v2", "path": "lwk_v2"},
+                "vendor/other": {"name": "other", "branch": "main", "path": "vendor/other"},
+            },
+        )
+        self.assertEqual(entries["vendor/other"]["url"], "https://example.invalid/other.git")
+        self.assertTrue(install._is_local_url(entries["lwk_v2"]["url"]), "套件条目记的是本机的套件仓库")
+
+        gm.write_text(self.OTHER_SUBMODULE + original, encoding="utf-8")  # 别的子模块排在套件之前，结论相同
+        st = self.statuses()
+        self.assertNotIn("kit:ref", st)
+        self.assertEqual(st["kit:url"], "warn")
+
+        # 换了别的子模块的分支不算；换了套件自己的分支才算
+        gm.write_text(original + self.OTHER_SUBMODULE.replace("branch = main", "branch = v9"), encoding="utf-8")
+        self.assertNotIn("kit:ref", self.statuses())
+        gm.write_text(original.replace("branch = v2", "branch = v3") + self.OTHER_SUBMODULE, encoding="utf-8")
+        self.assertEqual(self.check("kit:ref")["status"], "warn")
+        self.assertIn(".gitmodules 跟踪 v3，配置为 v2", self.check("kit:ref")["detail"])
+
+        # 被忽略的是别的子模块时，不能报成套件被忽略
+        gi = self.ws / ".gitignore"
+        text = gi.read_text(encoding="utf-8")
+        gi.write_text("vendor/\n" + text, encoding="utf-8")
+        self.assertNotIn("kit:ignored", self.statuses())
+        gi.write_text("lwk_v2/\n" + text, encoding="utf-8")
+        self.assertEqual(self.check("kit:ignored")["status"], "fail")
+        self.assertIn("套件子模块 lwk_v2/ 被 .gitignore 忽略", self.check("kit:ignored")["detail"])
+
+    def test_read_gitmodules_tolerates_missing_and_broken_files(self):
+        ws = self.base / "没有子模块的目录"
+        ws.mkdir()
+        self.assertEqual(install.read_gitmodules(ws), {}, "没有 .gitmodules 时返回空字典")
+        (ws / ".gitmodules").write_bytes(b"\xff\xfe\x00broken\n")
+        self.assertEqual(install.read_gitmodules(ws), {}, "读不出的 .gitmodules 不抛错，返回空字典")
+        (ws / ".gitmodules").write_text('[submodule "x"\npath = a\n', encoding="utf-8")
+        self.assertEqual(install.read_gitmodules(ws), {}, "格式损坏时返回空字典")
+
     def _existing_project_with_crlf_file(self, name: str) -> Path:
         """一个已提交过 CRLF 文件、开着 autocrlf 的项目（Windows 上的常见形态）。"""
         old = self.base / name

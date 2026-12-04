@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import configparser
 import json
 import os
 import re
@@ -150,22 +151,30 @@ def ensure_skills_link(ws: Path) -> str:
     raise OSError(f"无法创建技能链接：{link}")
 
 
-def read_gitmodules(ws: Path) -> Dict[str, str]:
+def read_gitmodules(ws: Path) -> Dict[str, Dict[str, str]]:
+    """解析 .gitmodules，返回 {路径: {"name", "url", "branch", "path"}}。
+
+    按 section 逐个取值：工作区里有多个子模块时，各条目互不覆盖，调用方按路径精准取用。
+    文件缺失或读不出时返回空字典。
+    """
     path = ws / ".gitmodules"
     if not path.is_file():
         return {}
-    out: Dict[str, str] = {}
-    section: Optional[str] = None
-    for line in path.read_text(encoding="utf-8").splitlines():
-        s = line.strip()
-        m = re.match(r'\[submodule "(.+)"\]', s)
-        if m:
-            section = m.group(1)
-            continue
-        if section and "=" in s and not s.startswith("#"):
-            k, v = s.split("=", 1)
-            if k.strip() in ("url", "branch", "path"):
-                out[k.strip()] = v.strip()
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read(path, encoding="utf-8")
+    except (configparser.Error, UnicodeDecodeError):
+        return {}
+    out: Dict[str, Dict[str, str]] = {}
+    for section in parser.sections():
+        sub_path = norm_posix(parser.get(section, "path", fallback=""))
+        if sub_path:
+            out[sub_path] = {
+                "name": section.split('"')[1] if '"' in section else section,
+                "url": parser.get(section, "url", fallback=""),
+                "branch": parser.get(section, "branch", fallback=""),
+                "path": sub_path,
+            }
     return out
 
 
@@ -425,13 +434,13 @@ def doctor_workspace(ws: Path) -> Dict[str, Any]:
             else:
                 add("kit:remote", "ok", "提交均已推送，分支不落后上游")
 
-    gm = read_gitmodules(ws)
+    gm = read_gitmodules(ws).get(norm_posix(kit_dir))
     if gm:
-        if _is_local_url(gm.get("url", "")):
+        if _is_local_url(gm["url"]):
             add("kit:url", "warn", "套件地址是本机路径，其他机器无法克隆；推送套件分支后用 git submodule set-url 换成远端地址")
-        if gm.get("branch") and gm["branch"] != kit_ref:
+        if gm["branch"] and gm["branch"] != kit_ref:
             add("kit:ref", "warn", f".gitmodules 跟踪 {gm['branch']}，配置为 {kit_ref}")
-        if is_repo and _git_ok(ws, "check-ignore", "--no-index", "-q", gm.get("path") or kit_dir):
+        if is_repo and _git_ok(ws, "check-ignore", "--no-index", "-q", gm["path"]):
             add("kit:ignored", "fail", f"套件子模块 {kit_dir}/ 被 .gitignore 忽略，提交后其他人拿不到套件")
 
     ctx = workspace_context(cfg)
