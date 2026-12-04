@@ -6,6 +6,7 @@
 
 ### 新增
 
+- 派单与验收引擎：`lwk/pkg.py` 与 `lwk pkg`／`lwk status`／`lwk inbox` 命令组。包级存储 `.lwk/records/<编号>/{meta.json,dispatch.md,receipt.md}`（拒绝单文件状态）；`pkg create` 冻结输入（工作区内校验 + SHA256）与基准提交，按阶段、关键词与角色自动注入记忆，生成派发卡（含当前宿主的派单指引）与六节回执模板；`pkg check` 五项核查（越界改动、回执占位、记忆逐条核销——拒绝“已阅读”、复核包盲审声明、候选按指纹入池），全过转 `checked`；`accept` 防重复收件，`reject` 退修、`abandon`、`supersede` 收尾；`pkg activate` 写被忽略的 `.lwk/cache/active_pkg`，worker 会话以环境变量 `LWK_ACTIVE_PKG` 认领，由 Hook 内核拦越界与未完成回执；`inbox` 候选池只追加（裁定不改原行），`adopt` 当场入库为记忆卡、`dismiss` 写明理由；`status` 聚合看板（--json）。调度技能第 5 节与 AGENTS.md 托管段同步接入。
 - 多 Harness 适配层与统一 Hook 内核：`lwk/adapters/`（Antigravity、Claude Code、generic 三个薄适配器，业务判断零重复）与 `lwk/hooks.py`（四个标准事件——session-start 注入协议与活跃包、pre-write 白名单守界、pre-commit 运行态与记忆核查、pre-stop 回执核查，非 LWK 工作区一律静默放行）。`lwk adapter list|show|enable|disable` 管理宿主，`lwk hook <harness> <event> [--dry-run] [--input-file]` 是宿主 hook 的统一入口。配置扩展 `harnesses`（旧配置缺省 claude-code+generic）与 `hooksEnabled`（缺省 false，显式启用才生成 hook 配置）；`sync` 生成与清理 hook 条目时只动 LWK 自己的、用户内容与其顺序原样保留、CRLF 不漂移；`doctor` 的 `hooks` 检查按 LWK 条目语义比对。Hook 只注册到工作区内的项目级配置，不写用户级。快速接入新宿主见 `docs/ADAPTER_GUIDE.md`。
 - `docs/setup.py`：一键接入脚本，可从远端直接取来执行（`git archive --remote … | tar -x -O | python3 - <目标目录>`，或 GitHub 的原始文件地址）。三种用法：凭空新建伞仓库（自动建初始化提交点）、接入已有项目（不自动提交，给出建议的 `git add`）、克隆已有伞仓库（`--workspace-repo`，含子模块检出与 `lwk sync`）。脚本只负责建仓库、挂子模块，初始化工作交给子模块里的 `lwk init`。脚本启动时自检是否在传输中被损坏（Windows PowerShell 5.1 的管道会把中文换成问号，实机复现：提示变问号，连自动创建的提交说明都成了乱码），被损坏就在动盘之前报错退出。
 - `lwk init`：一条命令建工作区——`git init`、挂套件子模块、写 `.lwk/config.json`，然后同步受管文件。可重复运行；套件已在工作区内时不重复添加子模块；可预期的错误在动盘之前报出。
@@ -19,7 +20,7 @@
 - 技能的记忆一节从五个动作扩为六个，新增“停靠时整理”；`AGENTS.md` 托管段的“记忆”一条同步。
 - `lwk/policy.py`：工作区入库与忽略口径的唯一真源，同时驱动 `.gitignore` 受管块的渲染和 `doctor` 的核对。
 - `templates/`：工作区协作规范通用段、LWK 托管段、CLAUDE.md、MAP.md、配置与调度技能模板。
-- `tests/`：143 项测试。`test_install.py` 31 项，覆盖首次生成、幂等、恢复、用户内容保护、v1 技能副本迁移、口径违规检出、标记异常拒绝、命令行两种输出模式、套件所在工作区优先、拒绝其他版本配置的工作区、接入已有项目时的换行规则、多子模块时按套件目录取条目、受管文件的换行风格保留、命令按安装方式渲染、hook 配置随 `hooksEnabled` 生成与清理、claude-code 停用后跳过相关核对、就地修复套件的流程与 `doctor` 对未推送和落后上游的提醒；`test_setup.py` 12 项，覆盖一键接入脚本的三种用法、重复运行、经标准输入调用、占位目录拒绝、传输中被损坏的脚本在动盘前被拒、接入时保留项目原有的换行处理；`test_memory.py` 44 项，覆盖卡片的增、列、看、改、退役与取代关系、召回的阶段筛选与排序、带关键词时必含常驻协议、短词按整词匹配、按角色筛选、通用卡片只读、坏卡不挡其余结果、`doctor` 对卡片的核对、v1 通用坑迁移后的可读性，以及写之前查重（含短标题与单字符的误报防护）、按天去重的命中记录、原子写的临时文件、`review` 的四张清单、退役时写明接管；`test_adapters.py` 23 项与 `test_hooks.py` 33 项，见上。
+- `tests/`：158 项测试。`test_install.py` 31 项，覆盖首次生成、幂等、恢复、用户内容保护、v1 技能副本迁移、口径违规检出、标记异常拒绝、命令行两种输出模式、套件所在工作区优先、拒绝其他版本配置的工作区、接入已有项目时的换行规则、多子模块时按套件目录取条目、受管文件的换行风格保留、命令按安装方式渲染、hook 配置随 `hooksEnabled` 生成与清理、claude-code 停用后跳过相关核对、就地修复套件的流程与 `doctor` 对未推送和落后上游的提醒；`test_setup.py` 12 项，覆盖一键接入脚本的三种用法、重复运行、经标准输入调用、占位目录拒绝、传输中被损坏的脚本在动盘前被拒、接入时保留项目原有的换行处理；`test_memory.py` 44 项，覆盖卡片的增、列、看、改、退役与取代关系、召回的阶段筛选与排序、带关键词时必含常驻协议、短词按整词匹配、按角色筛选、通用卡片只读、坏卡不挡其余结果、`doctor` 对卡片的核对、v1 通用坑迁移后的可读性，以及写之前查重（含短标题与单字符的误报防护）、按天去重的命中记录、原子写的临时文件、`review` 的四张清单、退役时写明接管；`test_adapters.py` 23 项与 `test_hooks.py` 33 项，见上；`test_pkg.py` 15 项，覆盖输入冻结与越界拦截、按阶段与角色注入、越界与改名检测（中文路径、反斜杠、基准后的提交）、回执占位与缺节拒收、记忆核销的敷衍拒收与不适用放行、盲审声明、候选去重、生命周期防重复收件、候选裁定防重复与看板。
 
 ### 变更
 

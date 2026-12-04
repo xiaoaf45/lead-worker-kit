@@ -14,7 +14,8 @@
 | [lwk/files.py](lwk/files.py) | 写文件的统一做法：内容不变不写，先落临时文件再改名（临时文件名带进程号与随机后缀，写失败清理残留），改名遇占用退避重试；写回时沿用原有换行风格 |
 | [lwk/memory.py](lwk/memory.py) | 项目记忆：卡片的读写、核对与召回（常驻协议、坑卡、决策；`recall` 先按阶段与角色再按触发词，带关键词时必含常驻协议，短 ASCII 词按整词匹配）；整理——写之前查重、按天去重记录召回命中、`review` 清单、退役时写明由谁接管 |
 | [lwk/adapters/](lwk/adapters/) · [lwk/hooks.py](lwk/hooks.py) | 多宿主适配层与统一 Hook 内核：三个薄适配器（Antigravity、Claude Code、generic）只做配置生成与 JSON 翻译；四个标准事件的门禁判断（非 LWK 工作区静默放行）。接入新宿主见 [docs/ADAPTER_GUIDE.md](docs/ADAPTER_GUIDE.md) |
-| [lwk/cli.py](lwk/cli.py) | 命令行解析与输出（`init`／`sync`／`doctor`／`memory` 命令组／`adapter`／`hook`） |
+| [lwk/pkg.py](lwk/pkg.py) | 派单与验收引擎：包级存储（meta／派发卡／回执）、状态机、`pkg check` 五项核查（越界、回执、记忆核销、盲审声明、候选入池）、候选池与看板 |
+| [lwk/cli.py](lwk/cli.py) | 命令行解析与输出（`init`／`sync`／`doctor`／`memory`／`adapter`／`hook`／`pkg`／`inbox`／`status`） |
 | [templates/agents.md](templates/agents.md) | 工作区协作规范通用段（提交规范、任务管理、目录与数据规范、临时文件、项目派单约定占位） |
 | [templates/agents_lwk_section.md](templates/agents_lwk_section.md) | AGENTS.md 的 LWK 托管段：套件、就地修复套件的规程（四步，推送前经用户确认）、技能、入库口径、记忆、派单与执行、提交前自检 |
 | [templates/claude.md](templates/claude.md) | CLAUDE.md 入口桥接 |
@@ -23,5 +24,5 @@
 | [templates/skills/lwk-dispatch/SKILL.md](templates/skills/lwk-dispatch/SKILL.md) | 安装到工作区的派单与执行规程（技能模板）：铁律、Lead 派单、worker 执行与交件、记忆的六个动作、接入命令之前怎么用 |
 | [memory/cards/](memory/cards/) | 跨项目通用坑卡 `GPIT-001…008`，由 v1 的 `global_pitfalls.jsonl` 迁来；召回时一并参与，工作区里只读 |
 | [packs/](packs/) · [workflows/](workflows/) | v1 的可选角色包与批处理模板（去留待定） |
-| [tests/test_install.py](tests/test_install.py) · [tests/test_setup.py](tests/test_setup.py) · [tests/test_memory.py](tests/test_memory.py) · [tests/test_adapters.py](tests/test_adapters.py) · [tests/test_hooks.py](tests/test_hooks.py) | init / sync / doctor 行为测试（31 项）；一键接入脚本行为测试（12 项）；项目记忆行为测试（44 项）；适配器契约与协议测试（23 项）；Hook 内核测试（33 项） |
+| [tests/test_install.py](tests/test_install.py) · [tests/test_setup.py](tests/test_setup.py) · [tests/test_memory.py](tests/test_memory.py) · [tests/test_adapters.py](tests/test_adapters.py) · [tests/test_hooks.py](tests/test_hooks.py) · [tests/test_pkg.py](tests/test_pkg.py) | init / sync / doctor 行为测试（31 项）；一键接入脚本行为测试（12 项）；项目记忆行为测试（44 项）；适配器契约与协议测试（23 项）；Hook 内核测试（33 项）；派单引擎测试（15 项） |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更记录 |
