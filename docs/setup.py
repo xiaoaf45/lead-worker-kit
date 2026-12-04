@@ -42,9 +42,9 @@
 流程（新建与接入模式）：
     1. 目标目录不存在则创建；不是 git 仓库则 git init
     2. 套件子模块不存在则 git submodule add -b <套件分支>；已存在则跳过
-    3. lwk init 生成受管文件与技能链接；lwk doctor 自检
-    4. 凭空新建时创建初始化提交点（--no-commit 可跳过）；接入已有项目时不自动提交，
-       只给出建议的 git add 命令，避免把项目里无关的改动一并提交
+    3. lwk init 生成受管文件与技能链接；lwk doctor 自检，有失败项即停
+    4. 凭空新建时创建初始化提交点（--no-commit 可跳过），提交后再自检一次并回显结果；
+       接入已有项目时不自动提交，只给出建议的 git add 命令，避免把项目里无关的改动一并提交
 
 流程（克隆模式）：
     1. git clone --branch <分支>（缺省默认分支）→ 目标目录
@@ -238,8 +238,12 @@ def initial_commit(target: Path, kit_ref: str) -> None:
     step("初始化提交点已创建")
 
 
-def init_and_check(target: Path, kit_name: str, name: str | None, profile: str) -> list[str]:
-    """运行 lwk init --json 与 doctor。返回本次新生成或改动的受管文件。"""
+def init_and_check(target: Path, kit_name: str, name: str | None, profile: str, show_check: bool) -> list[str]:
+    """运行 lwk init --json 与 doctor。返回本次新生成或改动的受管文件。
+
+    show_check 为假时不回显自检输出：凭空新建紧接着会创建初始化提交，提交前自检里的“尚未提交”
+    提醒是多余的；提交之后再自检一次，那才是最终状态。
+    """
     args = ["init", "--json", "--profile", profile]
     if name:
         args += ["--name", name]
@@ -248,9 +252,13 @@ def init_and_check(target: Path, kit_name: str, name: str | None, profile: str) 
         changed = json.loads(res.stdout).get("changed", [])
     except ValueError:
         changed = []
-    if lwk(target, kit_name, "doctor", check=False).returncode != 0:
+    check = lwk(target, kit_name, "doctor", check=False, capture=True)
+    if check.returncode != 0:
+        print(check.stdout.rstrip())
         error("自检未通过，见上方 [FAIL] 项")
         sys.exit(1)
+    if show_check:
+        print(check.stdout.rstrip())
     return changed
 
 
@@ -335,9 +343,13 @@ def main() -> int:
         else:
             fresh = ensure_repo(target)
             ensure_submodule(target, args.kit_url, args.kit_ref, args.kit_name)
-            changed = init_and_check(target, args.kit_name, args.name, args.profile)
-            if fresh and not args.no_commit:
+            commit_now = fresh and not args.no_commit
+            changed = init_and_check(target, args.kit_name, args.name, args.profile, show_check=not commit_now)
+            if commit_now:
                 initial_commit(target, args.kit_ref)
+                if lwk(target, args.kit_name, "doctor", check=False).returncode != 0:
+                    error("自检未通过，见上方 [FAIL] 项")
+                    return 1
                 uncommitted = False
             else:
                 uncommitted = not fresh

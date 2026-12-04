@@ -92,6 +92,8 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(git(target, "status", "--porcelain").stdout, "", "初始化提交后工作树应干净")
         self.assertIn("跟踪分支 v2", res.stdout)
         self.assertIn("初始化提交点已创建", res.stdout)
+        self.assertIn("失败 0", res.stdout, "提交之后再自检，回显的是最终状态")
+        self.assertNotIn("[WARN] assets", res.stdout, "自检紧接着就被提交，“尚未提交”的提醒是误报")
 
     def test_fresh_without_git_identity_skips_commit(self):
         self.ident.write_text("", encoding="utf-8")
@@ -126,6 +128,28 @@ class SetupTests(unittest.TestCase):
         self.assertIn("<!-- lwk:begin -->", agents)
         self.assertNotIn("## 一、Git 提交规范", agents)
         self.assertIn("git add .gitmodules lwk_v2 .lwk/config.json", res.stdout, "建议的 git add 须带上工作区配置")
+        self.assertIn("[WARN] assets", res.stdout, "已有项目的文件尚未提交，自检如实提醒")
+
+    def test_existing_project_keeps_line_endings(self):
+        """接入已有项目不套用全仓库 * -text：否则 autocrlf=true 下原有的 CRLF 文件会显示为“已修改”。"""
+        target = self.base / "已有项目CRLF"
+        (target / "src").mkdir(parents=True)
+        crlf = target / "src" / "a.txt"
+        crlf.write_bytes(b"1\r\n2\r\n")
+        git(target, "init", "-b", "main")
+        git(target, "config", "core.autocrlf", "true")
+        git(target, "add", "-A")
+        git(target, "commit", "-q", "-m", "init")
+
+        self.assert_ok(self.setup(target, "--kit-url", str(self.kit)))
+
+        ga_lines = (target / ".gitattributes").read_text(encoding="utf-8").splitlines()
+        self.assertNotIn("* -text", ga_lines, "全仓库规则不能套到已有项目上")
+        self.assertIn("/.lwk/config.json -text", ga_lines)
+        st = os.stat(crlf)
+        os.utime(crlf, (st.st_atime + 5, st.st_mtime + 5))  # 时间戳变化后 git 会重新比对内容
+        touched = [line for line in git(target, "status", "--porcelain").stdout.splitlines() if "src/a.txt" in line]
+        self.assertEqual(touched, [], "项目原有的 CRLF 文件不应显示为已修改")
 
     def test_directory_with_files_but_no_repo(self):
         target = self.base / "散目录"
