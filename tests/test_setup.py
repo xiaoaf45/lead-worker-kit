@@ -16,6 +16,7 @@ from pathlib import Path
 KIT_ROOT = Path(__file__).resolve().parents[1]
 SETUP = KIT_ROOT / "docs" / "setup.py"
 KIT_PARTS = ("bin", "lwk", "templates", "VERSION", ".gitignore")
+RAW_SETUP_URL = "https://raw.githubusercontent.com/xiaoaf45/lead-worker-kit/v2/docs/setup.py"
 
 
 def make_kit_repo(path: Path) -> None:
@@ -124,7 +125,7 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(agents.startswith("# 我的规范\n\n只写授权路径。"), "原有规范保留在前，不被模板替换")
         self.assertIn("<!-- lwk:begin -->", agents)
         self.assertNotIn("## 一、Git 提交规范", agents)
-        self.assertIn("git add .gitmodules lwk_v2", res.stdout)
+        self.assertIn("git add .gitmodules lwk_v2 .lwk/config.json", res.stdout, "建议的 git add 须带上工作区配置")
 
     def test_directory_with_files_but_no_repo(self):
         target = self.base / "散目录"
@@ -152,6 +153,26 @@ class SetupTests(unittest.TestCase):
         self.assert_ok(self.setup(target, "--kit-url", str(self.kit), via_stdin=True))
         self.assertTrue((target / "lwk_v2" / "VERSION").is_file())
         self.assertTrue((target / "AGENTS.md").is_file())
+
+    def test_corrupted_source_is_refused_before_touching_disk(self):
+        """Windows PowerShell 5.1 的管道会把中文换成问号；被损坏的脚本必须在动盘前停下，且提示用 ASCII。"""
+        target = self.base / "被损坏"
+        text = SETUP.read_text(encoding="utf-8")
+        corrupted = "".join(ch if ord(ch) < 128 else "?" for ch in text)
+        res = subprocess.run(
+            [sys.executable, "-X", "utf8", "-", str(target)],
+            input=corrupted,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=self.env,
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("Script corrupted in transit", res.stdout)
+        self.assertIn(RAW_SETUP_URL, res.stdout)
+        self.assertFalse(target.exists(), "被损坏的脚本不应动盘")
+        self.assertTrue(all(ord(ch) < 128 for ch in res.stdout.strip()), "损坏时的提示应全为 ASCII")
 
     def test_refuses_when_kit_dir_is_occupied(self):
         target = self.base / "占位"

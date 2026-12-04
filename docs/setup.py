@@ -28,10 +28,16 @@
     GitHub 不支持 git archive --remote，改用原始文件地址：
         curl -fsSL https://raw.githubusercontent.com/xiaoaf45/lead-worker-kit/v2/docs/setup.py \\
             | python3 - ~/work/my-project
+        或让 Python 自己取脚本（不经 shell 管道，Windows 的 PowerShell 与 cmd 用这条）：
+        python -X utf8 -c "import urllib.request as u;exec(u.urlopen('https://raw.githubusercontent.com/xiaoaf45/lead-worker-kit/v2/docs/setup.py').read())" F:\\work\\my-project
 
-    Windows / Git Bash 注意：进程替换 <(...) 对原生 Windows Python 不可用（它收到的 /dev/fd
-    路径打不开），请用上面“经标准输入喂给 python”的写法，命令名用 python 而不是 python3。
-    PowerShell：irm <原始文件地址> | python -X utf8 - <目标目录>
+    Windows / Git Bash 注意：
+        - 进程替换 <(...) 对原生 Windows Python 不可用（它收到的 /dev/fd 路径打不开），用上面
+          “经标准输入喂给 python”的写法，命令名用 python 而不是 python3。
+        - Windows PowerShell 5.1 不要用 irm | python，也不要在两条原生命令之间用管道传脚本
+          （curl.exe | python 同样不行）：它会把字节按控制台编码解码一遍，中文要么被替换成问号，
+          要么直接语法错。用上面“让 Python 自己取脚本”的写法，或先把脚本下载成文件再运行。
+        脚本启动时会自检是否在传输中被损坏；被损坏就在动盘之前报错。
 
 流程（新建与接入模式）：
     1. 目标目录不存在则创建；不是 git 仓库则 git init
@@ -63,9 +69,21 @@ from pathlib import Path
 # ─── 常量 ────────────────────────────────────────────────
 
 DEFAULT_KIT_URL = "https://github.com/xiaoaf45/lead-worker-kit.git"
+RAW_SETUP_URL = "https://raw.githubusercontent.com/xiaoaf45/lead-worker-kit/v2/docs/setup.py"
 DEFAULT_KIT_REF = "v2"
 DEFAULT_KIT_NAME = "lwk_v2"
 MIN_PYTHON = (3, 9)
+
+# ─── 传输自检 ────────────────────────────────────────────
+
+
+def source_intact() -> bool:
+    """脚本经某些管道传来时，中文会被替换成问号（Windows PowerShell 5.1 的 irm | python 即如此）。
+
+    一侧写字面量、一侧写转义：字面量会跟着被损坏，转义不会。两者不等即脚本已损坏。
+    那样跑下去提示信息和提交说明都会是乱码，必须在动盘之前停下。
+    """
+    return "套件" == "\u5957\u4ef6"
 
 # ─── 输出工具 ────────────────────────────────────────────
 
@@ -287,6 +305,15 @@ def main() -> int:
     clone_mode = bool(args.workspace_repo)
     mode_label = f"克隆已有伞仓库 {args.workspace_repo}" if clone_mode else "新建或接入工作区"
 
+    if not source_intact():
+        # 这段只用 ASCII：脚本被损坏时，中文提示本身也会变成问号。
+        error("Script corrupted in transit: non-ASCII characters were replaced with '?'. Nothing has been changed.")
+        error("Do not pipe this script between native commands on Windows PowerShell 5.1 (irm | python, curl.exe | python).")
+        error("Use one of these instead:")
+        error(f'  python -X utf8 -c "import urllib.request as u;exec(u.urlopen(\'{RAW_SETUP_URL}\').read())" <target>')
+        error("  or download the script to a file first, then run: python -X utf8 setup.py <target>")
+        return 1
+
     print(_c("1", f"=== LWK 工作区接入 → {target}（{mode_label}，套件分支={args.kit_ref}）==="))
 
     if sys.version_info < MIN_PYTHON:
@@ -331,7 +358,7 @@ def main() -> int:
     if clone_mode:
         info("  2. 开始工作；提交前运行 python -X utf8 lwk_v2/bin/lwk.py doctor")
     elif uncommitted:
-        paths = " ".join([".gitmodules", args.kit_name, *sorted(changed)])
+        paths = " ".join([".gitmodules", args.kit_name, ".lwk/config.json", *sorted(changed)])
         info("  2. LWK 生成的文件尚未提交（项目里若有其他未提交改动，不会被带上）：")
         info(f"     git add {paths}")
         info("     git commit -m \"chore: 接入 LWK 套件\"")
