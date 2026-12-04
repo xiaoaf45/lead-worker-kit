@@ -245,40 +245,45 @@ def sync_workspace(ws: Path) -> SyncResult:
     blocks = managed_blocks(ctx)
     changed: List[str] = []
 
+    def mark(name: str) -> None:
+        """同一文件在一次同步里只记一次。"""
+        if name not in changed:
+            changed.append(name)
+
     for d in PROFILES[profile]["dirs"]:
         (ws / d).mkdir(parents=True, exist_ok=True)
     for d in PROFILES[profile]["keep"]:
         if not any((ws / d).iterdir()) and write_text(ws / d / ".gitkeep", ""):
-            changed.append(f"{d}/.gitkeep")
+            mark(f"{d}/.gitkeep")
 
     if not (ws / ".gitattributes").exists() and write_text(ws / ".gitattributes", GITATTRIBUTES):
-        changed.append(".gitattributes")
+        mark(".gitattributes")
 
     agents = ws / "AGENTS.md"
     if not agents.exists() and write_text(agents, render("agents.md", **ctx)):
-        changed.append("AGENTS.md（新建）")
+        mark("AGENTS.md")
     text = agents.read_text(encoding="utf-8")
     new = replace_block(text, AGENTS_BEGIN, AGENTS_END, blocks["agents_section"])
     if new != text and write_text(agents, new):
-        changed.append("AGENTS.md")
+        mark("AGENTS.md")
 
     claude = ws / "CLAUDE.md"
     text = claude.read_text(encoding="utf-8") if claude.exists() else ""
     new = replace_block(text, AGENTS_BEGIN, AGENTS_END, blocks["claude_md"])
     if new != text and write_text(claude, new):
-        changed.append("CLAUDE.md")
+        mark("CLAUDE.md")
 
     gi = ws / ".gitignore"
     text = gi.read_text(encoding="utf-8") if gi.exists() else gitignore_base_text()
     new = replace_block(text, GITIGNORE_BEGIN, GITIGNORE_END, blocks["gitignore_block"])
     if new != text and write_text(gi, new):
-        changed.append(".gitignore")
+        mark(".gitignore")
 
     if not (ws / "MAP.md").exists() and write_text(ws / "MAP.md", render("map.md", **ctx)):
-        changed.append("MAP.md（新建）")
+        mark("MAP.md")
 
     if write_text(ws / SKILL_PATH, blocks["skill"]):
-        changed.append(SKILL_PATH)
+        mark(SKILL_PATH)
 
     return SyncResult(changed, ensure_skills_link(ws))
 
