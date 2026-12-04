@@ -274,6 +274,16 @@ class WorkspaceTests(unittest.TestCase):
             init_workspace(target)
         self.assertFalse(target.exists(), "失败时不应留下半成品目录")
 
+    def test_doctor_distinguishes_modified_and_untracked_in_kit(self):
+        """套件目录里改了已跟踪文件才算失败；多出的未跟踪文件只提醒。"""
+        version = self.ws / "lwk_v2" / "VERSION"
+        original = version.read_bytes()
+        version.write_bytes(b"changed\n")
+        self.assertEqual(self.statuses()["kit"], "fail")
+        version.write_bytes(original)
+        (self.ws / "lwk_v2" / "scratch.txt").write_text("x", encoding="utf-8")
+        self.assertEqual(self.statuses()["kit"], "warn")
+
     def test_missing_ignored_dir_is_not_a_skeleton_gap(self):
         """tmp 是被忽略的临时目录，清掉之后 doctor 不应报目录缺失。"""
         shutil.rmtree(self.ws / "tmp")

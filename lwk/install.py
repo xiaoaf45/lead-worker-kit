@@ -378,8 +378,18 @@ def doctor_workspace(ws: Path) -> Dict[str, Any]:
         add("kit", "fail", f"套件子模块 {kit_dir}/ 未检出：运行 git submodule update --init")
     else:
         head = _git(kit_path, "rev-parse", "--short", "HEAD", check=False).strip()
-        if _git(kit_path, "status", "--porcelain", check=False).strip():
+        modified = _git(kit_path, "status", "--porcelain", "--untracked-files=no", check=False).strip()
+        untracked = [
+            line[3:]
+            for line in _git(kit_path, "status", "--porcelain", check=False).splitlines()
+            if line.startswith("?? ")
+        ]
+        if modified:
+            # 已跟踪的文件被改：套件副本与仓库记录不一致，必须处理。
             add("kit", "fail", f"{kit_dir}@{head} 有未提交改动；套件目录应保持只读")
+        elif untracked:
+            # 多出的未跟踪文件：可能是有人往套件目录里写了东西，也可能只是没被忽略的缓存。
+            add("kit", "warn", f"{kit_dir}@{head}（跟踪 {kit_ref}）有未跟踪文件：{', '.join(untracked[:4])}")
         else:
             add("kit", "ok", f"{kit_dir}@{head}（跟踪 {kit_ref}）")
 
