@@ -19,5 +19,5 @@
 | [templates/skills/lwk-dispatch/SKILL.md](templates/skills/lwk-dispatch/SKILL.md) | 安装到工作区的调度技能模板 |
 | [memory/global_pitfalls.jsonl](memory/global_pitfalls.jsonl) · [GLOBAL_PITFALLS.md](memory/GLOBAL_PITFALLS.md) | 跨项目通用坑库（v1 格式，待迁移） |
 | [packs/](packs/) · [workflows/](workflows/) | v1 的可选角色包与批处理模板（去留待定） |
-| [tests/test_install.py](tests/test_install.py) · [tests/test_setup.py](tests/test_setup.py) | init / sync / doctor 行为测试（18 项）；一键接入脚本行为测试（10 项） |
+| [tests/test_install.py](tests/test_install.py) · [tests/test_setup.py](tests/test_setup.py) | init / sync / doctor 行为测试（18 项）；一键接入脚本行为测试（11 项） |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更记录 |
