@@ -12,5 +12,5 @@
 - **技能**：只在 `.agents/skills` 维护；`.claude/skills` 是指向它的链接，只服务 Claude Code。
 - **入库口径**：记忆（`.lwk/memory`）、候选池（`.lwk/inbox.jsonl`）、派单记录（`.lwk/records`）与配置入库；沙箱、视图、缓存、锁不入库。
 - **记忆**：一卡一文件，放 `.lwk/memory/`，分常驻协议、坑卡、决策三类。开始一轮工作时先 `${cli} memory recall --stage <阶段> [--query 词…]`；做出决定或踩坑，当场 `${cli} memory add`；收件带回的候选当场裁定，不积压。阶段停靠时 `${cli} memory review`，按清单整理；问题修进工具后，对应的卡退役并写明由谁接管。
-- **派单与执行**：Lead 派单、worker 执行与交件、记忆随派单带出去随交件带回来，规程见 `.agents/skills/lwk-dispatch`。
+- **派单与执行**：Lead 派单、worker 执行与交件、记忆随派单带出去随交件带回来，规程见 `.agents/skills/lwk-dispatch`。派单 `lwk pkg create`（自动冻结输入与注入记忆），收件 `lwk pkg check` 通过后 `accept`，候选当场 `lwk inbox` 裁定，进度看 `lwk status`；worker 会话以 `LWK_ACTIVE_PKG=<编号>` 认领包，启用了 hook 的宿主据此拦越界写入与未完成的回执。
 - **提交前**：运行 `${cli} doctor`，有失败项先处理再提交。

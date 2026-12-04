@@ -55,8 +55,14 @@ Lead 与 worker 都按本规程执行。项目专属的派单约定（派单入�
 - **重复就变硬检查**：同一个坑在三个不同的日子被召回命中，就把它从卡片做成 `doctor` 或收件检查里的一条硬检查。检查上线后卡片退役，写明由谁接管：坑的来历留在卡里，召回时不再占位置。
 - **停靠时整理**：阶段停靠时跑 `lwk memory review`，按清单处理：合并重复的卡，给没填阶段的坑卡补阶段，退役不再适用的，把用得多的坑做成硬检查。
 
-## 5 现在能用到哪一步
+## 5 命令闭环
 
-记忆的读写、召回、查重与整理已经可用（`lwk memory`）。第 4 节的六个动作里，“对齐时召回”“决定时即写”“停靠时整理”现在就照做。
+记忆与派单的闭环都可用：`lwk memory`（见第 4 节）、`lwk pkg`、`lwk status`、`lwk inbox`。第 4 节的六个动作这样落地：
 
-派单与收件的命令还在移植。接入之前：派发卡与回执由 Lead 和 worker 按第 2、3 节的字段直接写，过程文件放 `.lwk/sandboxes/`；“派单时注入”由 Lead 把召回的卡写进派发卡；“收件时裁定”由 Lead 用 `lwk memory add` 把候选入库，或写明不采纳的理由。不要按 v1 的用法运行 `pack`、`accept`、`inbox`。
+- **对齐时召回**：Lead 用 `lwk memory recall --stage <阶段> [--query 词…] [--role <角色>]`。
+- **派单时注入**：`lwk pkg create --id <编号> --tier S|M|L --role <角色> --goal "目标与验收判据" --allow "g1,g2" [--inputs f1,f2] [--stage S2] [--query 词…]`——冻结输入（工作区内校验 + SHA256）与基准提交，按阶段、关键词与角色自动注入记忆，生成派发卡 `dispatch.md` 与回执模板。复核包（challenger）必须再给 `--executor "实际执行者" --review-mode cross_engine|same_host_isolated`。
+- **worker 执行**：会话设置环境变量 `LWK_ACTIVE_PKG=<编号>`。启用了 hook 的宿主会按写入白名单拦越界、在提交时拦运行态文件、在收工前拦未完成的回执；没启用 hook 的宿主靠自觉加 `lwk pkg check` 把关。范围外要停下申请，不擅自扩改。
+- **收件时核销与裁定**：`lwk pkg check <编号>` 核查实际改动是否全在白名单、回执六节是否齐且无占位、注入记忆是否逐条落实（拒绝“已阅读”）、复核包是否声明盲审；通过后转 `checked`，`lwk pkg accept` 收件（防重复），退修 `lwk pkg reject --reason`。回执带回的候选当场裁定：`lwk inbox list` → `lwk inbox adopt <编号> [--kind pitfall|decision]` 入库（查重不过加 `--force`），或 `lwk inbox dismiss <编号> --reason`。
+- **决定时即写／重复就变硬检查／停靠时整理**：同第 4 节（`lwk memory add`／`review`）。
+
+进度随时看 `lwk status`；包的生命周期（`activate`／`abandon`／`supersede`）见 `lwk pkg --help`。当前宿主怎么派 worker（子代理、隔离、只读复核的原语），Lead 用 `lwk adapter show <宿主>` 查看映射。两级盲审降级：优先跨引擎异构盲审（复核包 `--review-mode cross_engine` 并声明实际执行者）；单宿主环境退而用独立干净上下文 + 只读 challenger（`--review-mode same_host_isolated`）。过程文件仍放 `.lwk/sandboxes/`；v1 的 `pack` 命令已废弃，不要使用。
