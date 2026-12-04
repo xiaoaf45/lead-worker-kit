@@ -21,7 +21,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import KIT_ROOT, norm_posix
 from .policy import (
@@ -363,6 +363,26 @@ def map_unregistered(ws: Path) -> List[str]:
     return [p.name for p in sorted((ws / "task").glob("*.md")) if p.name not in map_text]
 
 
+def _kit_remote_state(kit_path: Path) -> Optional[Tuple[int, int]]:
+    """套件子模块与远端的关系：(HEAD 上未推送的提交数, 当前分支落后上游的提交数)。
+
+    就地修复套件的流程是改、提交、推送，再提交工作区的子模块指针。漏了推送，指针就指向远端
+    没有的提交，别人克隆不了。子模块平时停在游离 HEAD 上，所以不比“当前分支是否领先上游”，
+    而数 HEAD 上不在任何远端分支上的提交。游离 HEAD 没有上游，落后数记 0。
+    套件没有远端分支时返回 None，不作判断。
+    """
+    if not _git(kit_path, "for-each-ref", "--format=%(refname)", "refs/remotes", check=False).strip():
+        return None
+
+    def count(*args: str) -> int:
+        out = _git(kit_path, "rev-list", "--count", *args, check=False).strip()
+        return int(out) if out.isdigit() else 0
+
+    upstream = _git(kit_path, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}", check=False).strip()
+    behind = count("HEAD..@{upstream}") if upstream and upstream != "HEAD" else 0
+    return count("HEAD", "--not", "--remotes"), behind
+
+
 def doctor_workspace(ws: Path) -> Dict[str, Any]:
     """自检。fail 会让命令以非零退出；warn 只是提醒。"""
     ws = Path(ws).resolve()
@@ -400,13 +420,39 @@ def doctor_workspace(ws: Path) -> Dict[str, Any]:
             if line.startswith("?? ")
         ]
         if modified:
-            # 已跟踪的文件被改：套件副本与仓库记录不一致，必须处理。
-            add("kit", "fail", f"{kit_dir}@{head} 有未提交改动；套件目录应保持只读")
+            # 套件可以就地修复，但修改必须走完：提交并推送，再提交工作区的子模块指针。
+            add("kit", "fail", f"{kit_dir}@{head} 有未提交的修改：在套件仓库提交并推送，或撤销后再提交工作区")
         elif untracked:
             # 多出的未跟踪文件：可能是有人往套件目录里写了东西，也可能只是没被忽略的缓存。
             add("kit", "warn", f"{kit_dir}@{head}（跟踪 {kit_ref}）有未跟踪文件：{', '.join(untracked[:4])}")
         else:
             add("kit", "ok", f"{kit_dir}@{head}（跟踪 {kit_ref}）")
+
+        remote_state = _kit_remote_state(kit_path)
+        if remote_state is not None:
+            unpushed, behind = remote_state
+            if unpushed and behind:
+                add(
+                    "kit:remote",
+                    "warn",
+                    f"{kit_dir} 与远端分叉：本地有 {unpushed} 个提交未推送，分支落后上游 {behind} 个提交。"
+                    f"先 git -C {kit_dir} pull --rebase，再推送",
+                )
+            elif unpushed:
+                add(
+                    "kit:remote",
+                    "warn",
+                    f"{kit_dir} 有 {unpushed} 个提交未推送：git -C {kit_dir} push origin {kit_ref}。"
+                    "工作区指针指向远端没有的提交时，别人克隆不了",
+                )
+            elif behind:
+                add(
+                    "kit:remote",
+                    "warn",
+                    f"{kit_dir} 的分支落后上游 {behind} 个提交：git -C {kit_dir} pull --ff-only，在最新版本上改",
+                )
+            else:
+                add("kit:remote", "ok", "提交均已推送，分支不落后上游")
 
     gm = read_gitmodules(ws)
     if gm:

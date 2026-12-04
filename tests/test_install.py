@@ -12,6 +12,7 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+from typing import Dict
 from unittest.mock import patch
 
 KIT_ROOT = Path(__file__).resolve().parents[1]
@@ -45,9 +46,14 @@ MANAGED_FILES = (
 
 
 def make_kit_repo(path: Path) -> None:
-    """造一个最小的“套件仓库”：一个提交，分支 v2。"""
+    """造一个最小的“套件仓库”：一个提交，分支 v2。
+
+    它是工作区里子模块的 origin，又带着工作树；允许推送当前检出的分支，才能模拟“在子模块里
+    提交并推送”的流程（默认设置下 git 会拒绝：refusing to update checked out branch）。
+    """
     path.mkdir(parents=True)
     subprocess.run(["git", "init", "-b", "v2", str(path)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(path), "config", "receive.denyCurrentBranch", "updateInstead"], check=True)
     (path / "VERSION").write_text("0-test\n", encoding="utf-8")
     subprocess.run(["git", *GIT_IDENTITY, "add", "VERSION"], cwd=str(path), check=True, capture_output=True)
     subprocess.run(["git", *GIT_IDENTITY, "commit", "-m", "init"], cwd=str(path), check=True, capture_output=True)
@@ -92,6 +98,9 @@ class WorkspaceTests(unittest.TestCase):
     def statuses(self):
         return {c["name"]: c["status"] for c in doctor_workspace(self.ws)["checks"]}
 
+    def check(self, name: str) -> Dict[str, str]:
+        return next(c for c in doctor_workspace(self.ws)["checks"] if c["name"] == name)
+
     def snapshot(self):
         return {f: (self.ws / f).read_bytes() for f in MANAGED_FILES}
 
@@ -111,6 +120,9 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(agents.count(AGENTS_END), 1)
         self.assertIn("## 五、项目派单约定", agents)
         self.assertIn("python -X utf8 lwk_v2/bin/lwk.py doctor", agents)
+        self.assertIn("发现套件问题就修，不要绕", agents, "托管段写明 Lead 要就地修复套件")
+        self.assertIn("git -C lwk_v2 switch v2 && git -C lwk_v2 pull --ff-only", agents)
+        self.assertNotIn("只读", agents[agents.index(AGENTS_BEGIN):], "托管段不再把套件写成只读")
 
         rendered = "".join((self.ws / f).read_text(encoding="utf-8") for f in MANAGED_FILES if f.endswith((".md", ".json")))
         self.assertNotIn("${", rendered, "模板占位符没有全部替换")
@@ -287,10 +299,59 @@ class WorkspaceTests(unittest.TestCase):
         version = self.ws / "lwk_v2" / "VERSION"
         original = version.read_bytes()
         version.write_bytes(b"changed\n")
-        self.assertEqual(self.statuses()["kit"], "fail")
+        self.assertEqual(self.check("kit")["status"], "fail")
+        self.assertIn("未提交的修改", self.check("kit")["detail"])
         version.write_bytes(original)
         (self.ws / "lwk_v2" / "scratch.txt").write_text("x", encoding="utf-8")
-        self.assertEqual(self.statuses()["kit"], "warn")
+        self.assertEqual(self.check("kit")["status"], "warn")
+
+    def test_doctor_warns_on_unpushed_kit_commits(self):
+        """就地修复套件后漏了推送：工作区指针会指向远端没有的提交，doctor 要提醒；推送后恢复。"""
+        kit = self.ws / "lwk_v2"
+        self.assertEqual(self.check("kit:remote")["status"], "ok")
+        git_in(kit, "commit", "-q", "--allow-empty", "-m", "fix: 就地修复")
+        remote = self.check("kit:remote")
+        self.assertEqual(remote["status"], "warn")
+        self.assertIn("1 个提交未推送", remote["detail"])
+
+        git_in(kit, "checkout", "-q", "--detach")  # 子模块平时停在游离 HEAD 上，在这里提交同样要能发现
+        git_in(kit, "commit", "-q", "--allow-empty", "-m", "fix: 游离 HEAD 上的提交")
+        self.assertIn("2 个提交未推送", self.check("kit:remote")["detail"])
+
+        git_in(kit, "push", "-q", "origin", "HEAD:refs/heads/v2")
+        self.assertEqual(self.check("kit:remote")["status"], "ok")
+
+    def test_doctor_warns_when_kit_branch_is_behind_or_diverged(self):
+        """切到套件分支却没取最新：在过时的版本上改之前，doctor 要提醒。"""
+        kit = self.ws / "lwk_v2"
+        (self.kit / "VERSION").write_text("0-test-2\n", encoding="utf-8")
+        git_in(self.kit, "commit", "-q", "-am", "远端新提交")
+        git_in(kit, "fetch", "-q")
+        remote = self.check("kit:remote")
+        self.assertEqual(remote["status"], "warn")
+        self.assertIn("落后上游 1 个提交", remote["detail"])
+
+        git_in(kit, "commit", "-q", "--allow-empty", "-m", "fix: 在旧版本上改")
+        remote = self.check("kit:remote")
+        self.assertEqual(remote["status"], "warn")
+        self.assertIn("分叉", remote["detail"])
+
+    def test_fix_kit_in_place_workflow(self):
+        """AGENTS.md 规定的就地修复流程：改、提交、推送套件，再提交工作区的子模块指针。"""
+        kit = self.ws / "lwk_v2"
+        git_in(self.ws, "add", "-A")
+        git_in(self.ws, "commit", "-q", "-m", "init")  # 修复前工作区是已提交的状态
+        (kit / "VERSION").write_text("0-test-fixed\n", encoding="utf-8")
+        self.assertEqual(self.check("kit")["status"], "fail", "改了没提交：拦住工作区的提交")
+        git_in(kit, "commit", "-q", "-am", "fix: 就地修复")
+        self.assertEqual(self.check("kit:remote")["status"], "warn", "提交了没推送：提醒")
+        git_in(kit, "push", "-q", "origin", "HEAD:refs/heads/v2")
+        self.assertEqual(self.check("kit")["status"], "ok")
+        self.assertEqual(self.check("kit:remote")["status"], "ok")
+        self.assertIn(" M lwk_v2", self.git("status", "--porcelain"), "工作区看到子模块指针变了")
+        git_in(self.ws, "add", "lwk_v2")
+        git_in(self.ws, "commit", "-q", "-m", "chore: 套件子模块移到修复提交")
+        self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_missing_ignored_dir_is_not_a_skeleton_gap(self):
         """tmp 是被忽略的临时目录，清掉之后 doctor 不应报目录缺失。"""
@@ -323,7 +384,11 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(rep["ok"])
 
     def test_kit_workspace_takes_priority_over_cwd(self):
-        """命令以绝对路径从别处调用时，定位到套件所在的工作区，而不是当前目录所在的工作区。"""
+        """命令以绝对路径从别处调用时，定位到套件所在的工作区，而不是当前目录所在的工作区。
+
+        套件自己可能就检出在某个工作区的子模块里（就地修复套件时就是这样跑测试的），
+        所以两段都显式指定套件位置，结论不取决于测试从哪里运行。
+        """
         import lwk
 
         other = self.base / "另一个工作区"
@@ -332,7 +397,8 @@ class WorkspaceTests(unittest.TestCase):
         cwd = os.getcwd()
         try:
             os.chdir(other)
-            self.assertEqual(lwk.resolve_workspace_root(), other.resolve())
+            with patch.object(lwk, "KIT_ROOT", self.base / "不在工作区里的套件"):
+                self.assertEqual(lwk.resolve_workspace_root(), other.resolve(), "套件不在工作区里时，按当前目录定位")
             with patch.object(lwk, "KIT_ROOT", kit_in_ws), patch.object(install, "KIT_ROOT", kit_in_ws):
                 self.assertEqual(lwk.resolve_workspace_root(), self.ws.resolve())
                 self.assertEqual(sync_workspace(lwk.resolve_workspace_root()).changed, [])
