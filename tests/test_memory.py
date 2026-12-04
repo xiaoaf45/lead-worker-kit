@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import date, timedelta
 from io import StringIO
 from pathlib import Path
 
@@ -283,6 +284,150 @@ class MemoryTests(unittest.TestCase):
         check = self.memory_check()
         self.assertEqual(check["status"], "warn")
         self.assertIn(f"常驻协议 {mem.PROTOCOL_CAP + 1} 条，超过上限 {mem.PROTOCOL_CAP}", check["detail"])
+
+    # ───────────────────────── 整理：写之前查重 ─────────────────────────
+
+    def test_add_refuses_likely_duplicates_unless_forced(self):
+        self.add("pitfall", "克隆后技能链接是断的", "--keywords", "克隆, 链接", "--body", BODY)
+        code, _, err = self.run_cli("add", "--kind", "pitfall", "--title", "克隆后技能链接是断的（复现）", "--body", BODY)
+        self.assertEqual((code, "疑似与已有的卡重复" in err, "PIT-001" in err, "--force" in err), (1, True, True, True))
+        self.assertFalse((self.card_dir() / "PIT-002.md").exists(), "疑似重复时不写入")
+        self.assertEqual(self.add("pitfall", "克隆后技能链接是断的（复现）", "--body", BODY, "--force"), "PIT-002")
+
+    def test_add_flags_shared_keywords_and_global_cards(self):
+        self.add("pitfall", "审阅时过期数据混入", "--keywords", "年份, 报价, 成本", "--body", BODY)
+        code, _, err = self.run_cli(
+            "add", "--kind", "pitfall", "--title", "完全不同的标题", "--keywords", "年份, 报价, 财报", "--body", BODY
+        )
+        self.assertEqual((code, "共用触发词 2 个" in err), (1, True), "共用两个以上触发词且重合度过半，视为疑似重复")
+
+        code, _, err = self.run_cli("add", "--kind", "pitfall", "--title", "异步子任务超时或状态滞后不等于未送达", "--body", BODY)
+        self.assertEqual((code, "GPIT-001" in err), (1, True), "通用卡片也参与查重")
+
+    def test_duplicate_check_ignores_retired_cards_and_short_title_neighbours(self):
+        self.add("pitfall", "克隆后技能链接是断的", "--body", BODY)
+        self.ok("retire", "PIT-001")
+        self.assertEqual(self.add("pitfall", "克隆后技能链接是断的", "--body", BODY), "PIT-002", "已退役的卡是历史，不挡新卡")
+        for i in range(3):
+            self.add("pitfall", f"检查 {i}", "--body", BODY)
+        self.assertEqual(self.add("pitfall", "检查 3", "--body", BODY), "PIT-006", "短标题只认完全相同，差一个字不算重复")
+        self.assertEqual(self.add("pitfall", "x", "--body", BODY), "PIT-007", "单个字母落在别的标题里（如 POSIX）不算重复")
+
+    def test_supersedes_is_not_treated_as_duplicate(self):
+        self.add("decision", "推送套件分支前先经用户确认", "--body", BODY)
+        self.assertEqual(self.add("decision", "推送套件分支前先经用户确认", "--supersedes", "DEC-001", "--body", BODY), "DEC-002")
+
+    # ───────────────────────── 整理：命中记录 ─────────────────────────
+
+    def test_recall_records_one_hit_per_card_per_day(self):
+        self.add("pitfall", "克隆后技能链接是断的", "--keywords", "链接", "--body", BODY)
+        usage = self.card_dir() / mem.USAGE_FILE
+        mem.recall(self.ws, query=["链接"], origin="project")
+        mem.recall(self.ws, query=["链接"], origin="project")
+        mem.recall(self.ws, stage="S3", origin="project")  # 不带关键词的罗列不算命中
+        today = date.today().isoformat()
+        self.assertEqual(mem.load_usage(self.ws), {"PIT-001": {"days": 1, "first": today, "last": today}})
+        self.assertEqual(len(usage.read_text(encoding="utf-8").splitlines()), 1, "同一天同一张卡只记一次，文件不因反复召回而疯长")
+
+        mem.recall(self.ws, query=["链接"], origin="project", record=False)
+        self.assertEqual(len(usage.read_text(encoding="utf-8").splitlines()), 1, "record 为假时不记")
+
+    def test_recall_no_record_flag_and_usage_file_is_tracked(self):
+        self.add("pitfall", "克隆后技能链接是断的", "--keywords", "链接", "--body", BODY)
+        self.ok("recall", "--query", "链接", "--origin", "project", "--no-record")
+        self.assertFalse((self.card_dir() / mem.USAGE_FILE).exists())
+        self.ok("recall", "--query", "链接", "--origin", "project")
+        res = subprocess.run(["git", "-C", str(self.ws), "check-ignore", "-q", f".lwk/memory/{mem.USAGE_FILE}"])
+        self.assertNotEqual(res.returncode, 0, "命中记录是用的证据，要入库")
+
+    def test_load_usage_skips_broken_lines(self):
+        self.add("pitfall", "克隆后技能链接是断的", "--keywords", "链接", "--body", BODY)
+        self.add_usage("PIT-001", date.today().isoformat())
+        with (self.card_dir() / mem.USAGE_FILE).open("a", encoding="utf-8") as f:
+            f.write("不是 JSON 的一行\n" + json.dumps({"id": "PIT-001"}) + "\n")
+        self.assertEqual(mem.load_usage(self.ws)["PIT-001"]["days"], 1, "坏行与缺日期的行跳过，不挡住整理")
+
+    # ───────────────────────── 整理：review ─────────────────────────
+
+    def set_dates(self, card_id: str, day: str) -> None:
+        card = mem.read_card(self.card_dir() / f"{card_id}.md")
+        card.created = card.updated = day
+        mem.write_card(card)
+
+    def add_usage(self, card_id: str, *days: str) -> None:
+        path = self.card_dir() / mem.USAGE_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8", newline="\n") as f:
+            for day in days:
+                f.write(json.dumps({"date": day, "id": card_id, "stage": "", "query": ["x"]}, ensure_ascii=False) + "\n")
+
+    def test_review_lists_what_needs_attention(self):
+        today = date.today()
+        ago = [(today - timedelta(days=n)).isoformat() for n in (90, 30, 20, 10)]
+        self.add("pitfall", "从没人用上的旧坑", "--stage", "S1", "--body", BODY)  # 长期没命中
+        self.add("pitfall", "最近还在用的旧坑", "--stage", "S2", "--keywords", "常用", "--body", BODY)  # 旧但最近用过
+        self.add("pitfall", "在三个日子被命中的坑", "--keywords", "高频", "--body", BODY)  # 可转硬检查，且没填阶段
+        self.add("decision", "一个决定", "--body", BODY)
+        self.add("decision", "一个决定", "--body", BODY, "--force")  # 疑似重复的一对
+        self.add("protocol", "常驻协议也会变旧", "--body", BODY)
+        for card_id in ("PIT-001", "PIT-002", "PRO-001"):
+            self.set_dates(card_id, ago[0])
+        self.add_usage("PIT-002", today.isoformat())
+        self.add_usage("PIT-003", *ago[1:])
+
+        rep = mem.review(self.ws)
+        self.assertEqual([c["id"] for c in rep["stale"]], ["PIT-001"], "最近用过的坑卡不算；常驻协议与决策不拿命中衡量")
+        self.assertEqual(rep["stale"][0]["age_days"], 90)
+        self.assertEqual([(c["id"], c["hit_days"]) for c in rep["harden"]], [("PIT-003", 3)])
+        self.assertEqual([(d["a"], d["b"]) for d in rep["duplicates"]], [("DEC-001", "DEC-002")])
+        self.assertEqual([c["id"] for c in rep["unscoped"]], ["PIT-003"])
+        self.assertEqual(
+            rep["counts"],
+            {"active": 6, "protocol": 1, "pitfall": 3, "decision": 2, "superseded": 0, "retired": 0, "global": 8},
+        )
+        self.assertEqual(rep["global_unused"], [f"GPIT-00{i}" for i in range(1, 9)])
+
+        out = self.ok("review")
+        self.assertIn("生效 6 张（常驻协议 1、坑卡 3、决策 2）", out)
+        self.assertIn("DEC-001「一个决定」 ↔ DEC-002「一个决定」", out)
+        self.assertIn("PIT-001「从没人用上的旧坑」  生效 90 天，从未命中", out)
+        self.assertIn("PIT-003「在三个日子被命中的坑」  命中 3 天", out)
+        self.assertIn("没填阶段", out)
+        self.assertIn("通用卡 8 张在本工作区从未被召回", out)
+
+    def test_review_counts_retired_and_superseded_and_reports_doctor_problems(self):
+        self.add("decision", "旧决定", "--body", BODY)
+        self.add("decision", "新决定", "--supersedes", "DEC-001", "--body", BODY)
+        self.add("pitfall", "一个坑", "--body", BODY)
+        self.ok("retire", "PIT-001", "--taken-over-by", "doctor 的 kit:remote 检查")
+        (self.card_dir() / "broken.md").write_text("没有 front matter\n", encoding="utf-8")
+        rep = mem.review(self.ws)
+        self.assertEqual((rep["counts"]["active"], rep["counts"]["superseded"], rep["counts"]["retired"]), (1, 1, 1))
+        self.assertTrue(any("broken.md" in p for p in rep["problems"]), "doctor 判失败的问题也列进来，一个地方看全")
+        self.assertEqual(rep["unscoped"], [], "已退役的卡不再算没填阶段")
+
+    def test_review_when_nothing_needs_attention(self):
+        self.add("pitfall", "一个填好了阶段的坑", "--stage", "S1", "--body", BODY)
+        self.assertIn("没有该处理的", self.ok("review"))
+
+    # ───────────────────────── 整理：退役时写明由谁接管 ─────────────────────────
+
+    def test_retire_records_what_took_over(self):
+        self.add("pitfall", "一个坑", "--body", BODY)
+        out = self.ok("retire", "PIT-001", "--taken-over-by", "doctor 的 kit:remote 检查")
+        self.assertIn("已退役 PIT-001", out)
+        card = mem.read_card(self.card_dir() / "PIT-001.md")
+        self.assertEqual(card.taken_over_by, "doctor 的 kit:remote 检查")
+        self.assertIn(f"## 接管\n\n由 doctor 的 kit:remote 检查 接管（{date.today().isoformat()}）", card.body)
+        self.assertIn("taken_over_by: doctor 的 kit:remote 检查", (self.card_dir() / "PIT-001.md").read_text(encoding="utf-8"))
+        self.assertIn("PIT-001", self.ok("show", "PIT-001"), "退役的卡仍能查到：它解释了为什么有那条检查")
+
+    def test_taken_over_by_is_only_for_retired_cards(self):
+        self.add("pitfall", "一个坑", "--body", BODY)
+        card = mem.read_card(self.card_dir() / "PIT-001.md")
+        with self.assertRaises(mem.CardError):
+            mem.update_card(card, taken_over_by="某条检查")
+        self.assertEqual(card.taken_over_by, "")
 
     # ───────────────────────── 其他 ─────────────────────────
 

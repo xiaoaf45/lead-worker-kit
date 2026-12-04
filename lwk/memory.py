@@ -5,10 +5,14 @@
 
 卡片是带一段 front matter 的 Markdown。front matter 每行 `键: 值`，列表用逗号分隔，不用 YAML 的
 嵌套：只用标准库就能读写，人也能直接改。正文按类型有小节骨架。
+
+记忆会越积越多，所以除了读写，还要能整理：写之前查重，记下每次召回命中，review 列出该处理的卡，
+问题修进工具后卡片退役并注明由谁接管。
 """
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import date
@@ -22,6 +26,14 @@ KINDS = {"protocol": "常驻协议", "pitfall": "坑卡", "decision": "决策"}
 PREFIX = {"protocol": "PRO", "pitfall": "PIT", "decision": "DEC"}
 STATUSES = {"active": "生效", "superseded": "已取代", "retired": "已退役"}
 PROTOCOL_CAP = 12  # 常驻协议每次对齐都要读完，条数必须有上限
+
+# 整理的阈值
+STALE_DAYS = 60  # 坑卡生效了这么多天，且最近这么多天没被召回命中，就该复核
+HARDEN_DAYS = 3  # 同一个坑在这么多个不同的日子被召回命中，就该做成硬检查
+DUPLICATE_TITLE = 0.6  # 标题相似度（相邻两字的重合度）达到它，视为疑似重复
+DUPLICATE_KEYWORDS = 0.5  # 触发词重合度达到它、且共用两个以上，视为疑似重复
+SHORT_TITLE = 7  # 归一化后不足这个长度的标题只认完全相同：短标题差一两个字就会撞车，比如“协议 10”与“协议 11”
+USAGE_FILE = "_usage.jsonl"  # 召回命中记录，同一天同一张卡只记一次
 
 SKELETONS = {
     "protocol": "## 要求\n\n（必须怎么做。）\n\n## 理由\n\n（不这么做会怎样。）\n",
@@ -43,6 +55,7 @@ FIELDS = (
     "keywords",
     "supersedes",
     "superseded_by",
+    "taken_over_by",
     "source",
     "created",
     "updated",
@@ -65,6 +78,7 @@ class Card:
     keywords: List[str] = field(default_factory=list)
     supersedes: str = ""
     superseded_by: str = ""
+    taken_over_by: str = ""  # 退役时由谁接管了这个坑，比如某条 doctor 检查
     source: str = ""
     created: str = ""
     updated: str = ""
@@ -91,6 +105,7 @@ class Card:
             "keywords": self.keywords,
             "supersedes": self.supersedes,
             "superseded_by": self.superseded_by,
+            "taken_over_by": self.taken_over_by,
             "source": self.source,
             "created": self.created,
             "updated": self.updated,
@@ -141,6 +156,7 @@ def parse_card(text: str, rel: str = "卡片") -> Card:
     card.keywords = split_list(raw.get("keywords", ""))
     card.supersedes = raw.get("supersedes", "")
     card.superseded_by = raw.get("superseded_by", "")
+    card.taken_over_by = raw.get("taken_over_by", "")
     card.source = raw.get("source", "")
     card.created = raw.get("created", "")
     card.updated = raw.get("updated", "")
@@ -154,7 +170,7 @@ def render_card(card: Card) -> str:
     for key, items in (("stage", card.stages), ("keywords", card.keywords)):
         if items:
             values[key] = ", ".join(items)
-    for key in ("supersedes", "superseded_by", "source", "created", "updated"):
+    for key in ("supersedes", "superseded_by", "taken_over_by", "source", "created", "updated"):
         if getattr(card, key):
             values[key] = getattr(card, key)
     values.update(card.extra)
@@ -231,6 +247,67 @@ def next_id(cards: Iterable[Card], kind: str, directory: Path) -> str:
     return f"{prefix}-{(max(numbers) if numbers else 0) + 1:03d}"
 
 
+# ───────────────────────── 查重 ─────────────────────────
+
+
+def _normalize(text: str) -> str:
+    return re.sub(r"[\W_]+", "", text.lower())
+
+
+def title_similarity(a: str, b: str) -> float:
+    """标题相似度：相邻两个字的重合度（Dice 系数）。对中文友好，不需要分词。
+
+    短标题只认完全相同；一个标题完全包含另一个时算相同，但较短的那个也要够长，
+    否则单个字母恰好出现在另一个标题里（比如 x 落在 POSIX 里）就会被判成重复。
+    """
+    na, nb = _normalize(a), _normalize(b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    if min(len(na), len(nb)) < SHORT_TITLE:
+        return 0.0
+    if na in nb or nb in na:
+        return 1.0
+    ba = {na[i : i + 2] for i in range(len(na) - 1)}
+    bb = {nb[i : i + 2] for i in range(len(nb) - 1)}
+    return 2 * len(ba & bb) / (len(ba) + len(bb))
+
+
+def similarity(a: Card, b: Card) -> Dict[str, Any]:
+    """两张卡的相似度：标题相似度、触发词重合度、共用的触发词个数。"""
+    ka = {k.strip().lower() for k in a.keywords if k.strip()}
+    kb = {k.strip().lower() for k in b.keywords if k.strip()}
+    shared = len(ka & kb)
+    union = len(ka | kb)
+    return {
+        "title_score": round(title_similarity(a.title, b.title), 2),
+        "keyword_score": round(shared / union, 2) if union else 0.0,
+        "shared_keywords": shared,
+    }
+
+
+def is_duplicate(sim: Dict[str, Any]) -> bool:
+    return sim["title_score"] >= DUPLICATE_TITLE or (
+        sim["shared_keywords"] >= 2 and sim["keyword_score"] >= DUPLICATE_KEYWORDS
+    )
+
+
+def find_duplicates(
+    cards: Sequence[Card], kind: str, title: str, keywords: Sequence[str] = (), *, exclude: Sequence[str] = ()
+) -> List[Dict[str, Any]]:
+    """一张还没写的卡与哪些生效中的同类型卡疑似重复。已退役、已取代的卡是历史，不参与比较。"""
+    probe = Card(id="", kind=kind, title=title, keywords=list(keywords))
+    found: List[Dict[str, Any]] = []
+    for c in cards:
+        if c.status != "active" or c.kind != kind or c.id in exclude:
+            continue
+        sim = similarity(probe, c)
+        if is_duplicate(sim):
+            found.append(dict(sim, id=c.id, title=c.title, origin=c.origin))
+    return found
+
+
 # ───────────────────────── 增、改、退役 ─────────────────────────
 
 
@@ -244,6 +321,7 @@ def add_card(
     source: str = "",
     supersedes: str = "",
     body: Optional[str] = None,
+    force: bool = False,
 ) -> Card:
     if kind not in KINDS:
         raise CardError(f"未知的卡片类型 {kind!r}，可用：{', '.join(KINDS)}")
@@ -274,6 +352,19 @@ def add_card(
             raise CardError(f"{supersedes} 是套件自带的通用卡片，只读，不能在工作区里取代")
         if old.status == "superseded":
             raise CardError(f"{supersedes} 已经被 {old.superseded_by} 取代；要再取代，请写 {old.superseded_by}")
+    suspects = find_duplicates(cards, kind, title, keywords, exclude=(supersedes,))
+    if suspects and not force:
+        # 写之前先查重：重复的卡会让同一个问题出现好几种说法，召回时一起冒出来。
+        why = "；".join(
+            f"{s['id']}「{s['title']}」（标题相似 {s['title_score']:.2f}）"
+            if s["title_score"] >= DUPLICATE_TITLE
+            else f"{s['id']}「{s['title']}」（共用触发词 {s['shared_keywords']} 个）"
+            for s in suspects
+        )
+        raise CardError(
+            f"疑似与已有的卡重复：{why}。"
+            "要补充那张卡就用 lwk memory edit；要取代它就用 --supersedes；确认是新卡加 --force"
+        )
     write_card(card)
     if old is not None:
         old.status, old.superseded_by, old.updated = "superseded", card.id, today
@@ -291,6 +382,7 @@ def update_card(
     source: Optional[str] = None,
     body: Optional[str] = None,
     note: str = "",
+    taken_over_by: str = "",
 ) -> List[str]:
     """改一张卡，返回改了哪些项。取代关系由 add 的 supersedes 维护，这里不接受 superseded 状态。"""
     if card.origin != "project":
@@ -302,6 +394,8 @@ def update_card(
             raise CardError(f"{card.id} 已被 {card.superseded_by} 取代，不能直接改状态；要恢复它，新建一张卡")
     if title is not None and not title.strip():
         raise CardError("标题不能为空")
+    if taken_over_by and (status or card.status) != "retired":
+        raise CardError("只有退役的卡才能写接管说明：配合 lwk memory retire 使用")
 
     changed: List[str] = []
     if title is not None and title.strip() != card.title:
@@ -326,6 +420,11 @@ def update_card(
         card.body = card.body.rstrip("\n") + f"\n\n> 退役说明（{date.today().isoformat()}）：{note.strip()}\n"
         card.body = card.body.strip("\n")
         changed.append("退役说明")
+    if taken_over_by and taken_over_by.strip() != card.taken_over_by:
+        # 问题修进了工具，卡片退役，但“为什么有这条检查”要留在这张卡里。
+        card.taken_over_by = taken_over_by.strip()
+        card.body = (card.body.rstrip("\n") + f"\n\n## 接管\n\n由 {card.taken_over_by} 接管（{date.today().isoformat()}）。").strip("\n")
+        changed.append("接管说明")
     if changed:
         card.updated = date.today().isoformat()
         write_card(card)
@@ -399,10 +498,14 @@ def recall(
     query: Sequence[str] = (),
     origin: Optional[str] = None,
     limit: int = 20,
+    record: bool = True,
 ) -> List[Dict[str, Any]]:
     """召回：先按阶段筛，再按触发词、标题、正文匹配。没有给词时列出阶段内全部生效的卡。
 
     返回的每一项带 reasons，说明这张卡为什么被召回：Lead 要能判断该不该把它注入派发卡。
+
+    带关键词的召回会把命中记进 .lwk/memory/_usage.jsonl，供 review 判断哪些卡长期没用上、
+    哪些用得多该做成硬检查。不带关键词的罗列不算命中。record 为假时不记。
     """
     cards, _ = load_cards(ws, strict=False, origin=origin)  # 读不出的卡跳过，由 doctor 报出
     terms = [q.strip().lower() for q in query if q.strip()]
@@ -431,4 +534,135 @@ def recall(
             continue
         hits.append((score, c, reasons))
     hits.sort(key=lambda h: (-h[0], order.get(h[1].kind, 9), h[1].origin != "project", h[1].id))
-    return [dict(c.to_dict(), score=score, reasons=reasons) for score, c, reasons in hits[:limit]]
+    rows = [dict(c.to_dict(), score=score, reasons=reasons) for score, c, reasons in hits[:limit]]
+    if terms and record:
+        record_hits(ws, rows, stage, terms)
+    return rows
+
+
+# ───────────────────────── 命中记录与整理 ─────────────────────────
+
+
+def usage_path(ws: Path) -> Path:
+    return memory_dir(ws) / USAGE_FILE
+
+
+def load_usage(ws: Path) -> Dict[str, Dict[str, Any]]:
+    """各张卡的召回命中：{编号: {"days": 命中过多少天, "first": 首次, "last": 最近}}。"""
+    usage: Dict[str, Dict[str, Any]] = {}
+    path = usage_path(ws)
+    if not path.is_file():
+        return usage
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue  # 命中记录是辅助信息，坏一行不该挡住召回与整理
+        if not isinstance(rec, dict) or not rec.get("id") or not rec.get("date"):
+            continue
+        u = usage.setdefault(rec["id"], {"days": 0, "first": rec["date"], "last": rec["date"]})
+        u["days"] += 1
+        u["first"] = min(u["first"], rec["date"])
+        u["last"] = max(u["last"], rec["date"])
+    return usage
+
+
+def record_hits(ws: Path, rows: Sequence[Dict[str, Any]], stage: Optional[str], query: Sequence[str]) -> int:
+    """记下一次带关键词的召回落在了哪些卡上，返回新记了几条。同一天同一张卡只记一次。
+
+    按天记而不按次记：天数才说明“多少个不同的日子用上了它”，文件也不会因为反复召回而疯长。
+    """
+    if not rows:
+        return 0
+    today = date.today().isoformat()
+    recorded = set()
+    path = usage_path(ws)
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if rec.get("date") == today:
+                recorded.add(rec.get("id"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    n = 0
+    with path.open("a", encoding="utf-8", newline="\n") as f:
+        for row in rows:
+            if row["id"] in recorded:
+                continue
+            recorded.add(row["id"])
+            n += 1
+            f.write(
+                json.dumps({"date": today, "id": row["id"], "stage": stage or "", "query": list(query)}, ensure_ascii=False)
+                + "\n"
+            )
+    return n
+
+
+def review(ws: Path, *, today: Optional[date] = None) -> Dict[str, Any]:
+    """整理清单：把该处理的卡列出来，供阶段停靠时逐项处理。只是报告，不改任何卡。
+
+    - stale：坑卡生效了 STALE_DAYS 天以上，且最近这么多天没有被召回命中。仍适用就补触发词，不适用就退役。
+    - harden：坑卡在 HARDEN_DAYS 个以上的日子被命中。做成 doctor 或收件检查，上线后退役并注明由谁接管。
+    - duplicates：疑似重复的卡对。合并，或用 --supersedes 取代。
+    - unscoped：没填阶段的坑卡。每个阶段都会被召回；确实跨阶段就不用动。
+    常驻协议每次对齐都要读，决策靠取代关系和事项结束来收敛，都不拿“命中”衡量。
+    """
+    today = today or date.today()
+
+    def days_since(day: str) -> Optional[int]:
+        try:
+            return (today - date.fromisoformat(day)).days
+        except ValueError:
+            return None
+
+    cards, broken = load_cards(ws, strict=False)
+    usage = load_usage(ws)
+    own_all = [c for c in cards if c.origin == "project"]
+    active = [c for c in cards if c.status == "active"]
+
+    stale: List[Dict[str, Any]] = []
+    harden: List[Dict[str, Any]] = []
+    unscoped: List[Dict[str, Any]] = []
+    for c in own_all:
+        if c.status != "active" or c.kind != "pitfall":
+            continue
+        use = usage.get(c.id)
+        age = days_since(c.updated or c.created)
+        idle = days_since(use["last"]) if use else None
+        if age is not None and age >= STALE_DAYS and (idle is None or idle >= STALE_DAYS):
+            stale.append(dict(c.to_dict(), age_days=age, last_hit=use["last"] if use else "", hit_days=use["days"] if use else 0))
+        if use and use["days"] >= HARDEN_DAYS:
+            harden.append(dict(c.to_dict(), hit_days=use["days"], last_hit=use["last"]))
+        if not c.stages:
+            unscoped.append(c.to_dict())
+
+    duplicates: List[Dict[str, Any]] = []
+    for i, a in enumerate(active):
+        for b in active[i + 1 :]:
+            if a.kind != b.kind:
+                continue
+            sim = similarity(a, b)
+            if is_duplicate(sim):
+                duplicates.append(dict(sim, a=a.id, a_title=a.title, b=b.id, b_title=b.title))
+
+    global_cards = [c for c in active if c.origin == "global"]
+    return {
+        "today": today.isoformat(),
+        "counts": {
+            "active": sum(1 for c in own_all if c.status == "active"),
+            "protocol": sum(1 for c in own_all if c.status == "active" and c.kind == "protocol"),
+            "pitfall": sum(1 for c in own_all if c.status == "active" and c.kind == "pitfall"),
+            "decision": sum(1 for c in own_all if c.status == "active" and c.kind == "decision"),
+            "superseded": sum(1 for c in own_all if c.status == "superseded"),
+            "retired": sum(1 for c in own_all if c.status == "retired"),
+            "global": len(global_cards),
+        },
+        "stale": stale,
+        "harden": harden,
+        "duplicates": duplicates,
+        "unscoped": unscoped,
+        "global_unused": [c.id for c in global_cards if c.id not in usage],
+        "problems": [f"{p.card_id} {p.message}" for p in validate(own_all)] + broken,
+    }

@@ -11,7 +11,7 @@ from typing import Any, List, Optional
 from . import __version__, norm_posix, resolve_workspace_root
 from . import memory as mem
 from .install import doctor_workspace, init_workspace, load_config, sync_workspace
-from .memory import KINDS, STATUSES
+from .memory import HARDEN_DAYS, KINDS, STALE_DAYS, STATUSES
 from .policy import DEFAULT_KIT_NAME, DEFAULT_KIT_REF, DEFAULT_PROFILE, PROFILES
 
 
@@ -60,6 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--keywords", default="", help="触发词，逗号分隔；召回时按它匹配")
     a.add_argument("--source", default="", help="来源：任务档案、回执或对话")
     a.add_argument("--supersedes", default="", help="被这张卡取代的卡片编号")
+    a.add_argument("--force", action="store_true", help="疑似与已有的卡重复也写入")
     add_body = a.add_mutually_exclusive_group()
     add_body.add_argument("--body", help="正文（Markdown）；不给则写入按类型的小节骨架")
     add_body.add_argument("--body-file", help="从文件读正文（Markdown）")
@@ -88,12 +89,16 @@ def build_parser() -> argparse.ArgumentParser:
     r = msub.add_parser("retire", help="退役一张卡", parents=[common])
     r.add_argument("card_id", help="卡片编号")
     r.add_argument("--note", default="", help="退役说明，记进正文")
+    r.add_argument("--taken-over-by", default="", help="接管这个坑的检查或工具，比如某条 doctor 检查；写进卡片的接管说明")
 
     c = msub.add_parser("recall", help="召回：先按阶段筛，再按触发词、标题、正文匹配", parents=[common])
     c.add_argument("--stage", help="当前阶段")
     c.add_argument("--query", nargs="*", default=[], help="关键词，空格分隔；不给则列出阶段内全部生效的卡")
     c.add_argument("--origin", choices=("project", "global"))
     c.add_argument("--limit", type=int, default=20)
+    c.add_argument("--no-record", action="store_true", help="不把本次命中记进 .lwk/memory/_usage.jsonl")
+
+    msub.add_parser("review", help="整理清单：列出该处理的卡（疑似重复、长期没命中、可转硬检查、没填阶段）", parents=[common])
     return p
 
 
@@ -104,12 +109,59 @@ def _warn_broken(broken: list, as_json: bool) -> None:
             print(f"[LWK 提醒] 读不出的卡片，已跳过：{item}", file=sys.stderr)
 
 
+def _print_review(rep: dict) -> None:
+    c = rep["counts"]
+    print(
+        f"记忆整理（{rep['today']}）：生效 {c['active']} 张（常驻协议 {c['protocol']}、坑卡 {c['pitfall']}、决策 {c['decision']}）；"
+        f"已取代 {c['superseded']}、已退役 {c['retired']}，不参与召回；通用卡 {c['global']} 张"
+    )
+    todo = False
+
+    def section(title: str, items: list, render) -> None:
+        nonlocal todo
+        if items:
+            todo = True
+            print(f"\n{title}（{len(items)}）")
+            for item in items:
+                print("  " + render(item))
+
+    section(
+        "疑似重复——合并，或用 add --supersedes 取代",
+        rep["duplicates"],
+        lambda d: f"{d['a']}「{d['a_title']}」 ↔ {d['b']}「{d['b_title']}」  标题相似 {d['title_score']:.2f}，共用触发词 {d['shared_keywords']} 个",
+    )
+    section(
+        f"长期没命中——生效 {STALE_DAYS} 天以上，最近 {STALE_DAYS} 天没有被召回；仍适用就补触发词，不适用就 retire",
+        rep["stale"],
+        lambda s: f"{s['id']}「{s['title']}」  生效 {s['age_days']} 天，" + (f"最后命中 {s['last_hit']}" if s["last_hit"] else "从未命中"),
+    )
+    section(
+        f"可转硬检查——在 {HARDEN_DAYS} 个以上的日子被命中；做成 doctor 或收件检查，上线后 retire --taken-over-by",
+        rep["harden"],
+        lambda h: f"{h['id']}「{h['title']}」  命中 {h['hit_days']} 天，最近 {h['last_hit']}",
+    )
+    section("没填阶段——每个阶段都会被召回；确实跨阶段就不用动", rep["unscoped"], lambda u: f"{u['id']}「{u['title']}」")
+    section("doctor 的问题——先处理", rep["problems"], lambda p: p)
+    if rep["global_unused"]:
+        print(f"\n通用卡 {len(rep['global_unused'])} 张在本工作区从未被召回：{'、'.join(rep['global_unused'])}")
+    if not todo:
+        print("\n没有该处理的。")
+
+
 def _run_memory(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
     cmd = args.memory_cmd
     body = getattr(args, "body", None)
     if body is None and getattr(args, "body_file", None):
         body = Path(args.body_file).read_text(encoding="utf-8-sig")
     origin = getattr(args, "origin", None)
+
+    if cmd == "review":
+        rep = mem.review(ws)
+        if as_json:
+            _emit(rep, True)
+        else:
+            _print_review(rep)
+        return 0
 
     if cmd == "add":
         card = mem.add_card(
@@ -121,6 +173,7 @@ def _run_memory(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
             source=args.source,
             supersedes=args.supersedes,
             body=body,
+            force=args.force,
         )
         if as_json:
             _emit(dict(card.to_dict(), skeleton=body is None), True)
@@ -134,7 +187,7 @@ def _run_memory(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
         return 0
 
     if cmd == "recall":
-        rows = mem.recall(ws, stage=args.stage, query=args.query, origin=origin, limit=args.limit)
+        rows = mem.recall(ws, stage=args.stage, query=args.query, origin=origin, limit=args.limit, record=not args.no_record)
         _, broken = mem.load_cards(ws, strict=False, origin=origin)
         if as_json:
             out = {"workspace": norm_posix(ws), "stage": args.stage, "query": list(args.query), "cards": rows}
@@ -200,7 +253,7 @@ def _run_memory(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
         return 0
 
     if cmd == "retire":
-        changed = mem.update_card(card, status="retired", note=args.note)
+        changed = mem.update_card(card, status="retired", note=args.note, taken_over_by=args.taken_over_by)
         _emit({"id": card.id, "changed": changed} if as_json else f"已退役 {card.id}" + (f"：{args.note}" if args.note else ""), as_json)
         return 0
 
