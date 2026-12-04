@@ -1,0 +1,190 @@
+"""docs/setup.py 的行为测试：凭空新建、接入已有项目、重复运行、克隆已有伞仓库、经标准输入调用。
+
+用当前检出的套件复制出一个可用的“套件仓库”（含命令行与模板），让脚本走完整流程。
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+KIT_ROOT = Path(__file__).resolve().parents[1]
+SETUP = KIT_ROOT / "docs" / "setup.py"
+KIT_PARTS = ("bin", "lwk", "templates", "VERSION", ".gitignore")
+
+
+def make_kit_repo(path: Path) -> None:
+    """用当前检出的套件造一个可用的套件仓库：分支 v2，一个提交。"""
+    path.mkdir(parents=True)
+    for part in KIT_PARTS:
+        src = KIT_ROOT / part
+        if src.is_dir():
+            shutil.copytree(src, path / part, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        else:
+            shutil.copy2(src, path / part)
+    subprocess.run(["git", "init", "-b", "v2", str(path)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(path), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(path), "commit", "-q", "-m", "kit"], check=True, capture_output=True)
+
+
+def git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", *args], cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace"
+    )
+
+
+class SetupTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="lwk_setup_")
+        self.base = Path(self._tmp.name)
+        self.kit = self.base / "套件仓库"
+        self.ident = self.base / "gitconfig"
+        self.ident.write_text("[user]\n\tname = lwk-test\n\temail = lwk-test@example.invalid\n", encoding="utf-8")
+        self.env = {**os.environ, "GIT_CONFIG_GLOBAL": str(self.ident), "GIT_CONFIG_NOSYSTEM": "1"}
+        make_kit_repo(self.kit)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def setup(self, target: Path, *args: str, via_stdin: bool = False) -> subprocess.CompletedProcess:
+        cmd = [sys.executable, "-X", "utf8", "-" if via_stdin else str(SETUP), str(target), *args]
+        return subprocess.run(
+            cmd,
+            input=SETUP.read_text(encoding="utf-8") if via_stdin else None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=self.env,
+        )
+
+    def assert_ok(self, res: subprocess.CompletedProcess) -> subprocess.CompletedProcess:
+        self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+        return res
+
+    def test_fresh_workspace(self):
+        target = self.base / "新" / "伞仓库"  # 多级路径原先不存在
+        res = self.assert_ok(self.setup(target, "--kit-url", str(self.kit)))
+
+        self.assertTrue((target / ".git").exists())
+        self.assertTrue((target / "lwk_v2" / "VERSION").is_file())
+        for rel in (
+            "AGENTS.md",
+            "CLAUDE.md",
+            "MAP.md",
+            ".gitignore",
+            ".gitattributes",
+            ".gitmodules",
+            ".lwk/config.json",
+            ".agents/skills/lwk-dispatch/SKILL.md",
+            "doc/.gitkeep",
+        ):
+            self.assertTrue((target / rel).is_file(), f"缺少 {rel}")
+        self.assertIn("branch = v2", (target / ".gitmodules").read_text(encoding="utf-8"))
+
+        self.assertEqual(len(git(target, "log", "--oneline").stdout.strip().splitlines()), 1, "应有一个初始化提交")
+        self.assertEqual(git(target, "status", "--porcelain").stdout, "", "初始化提交后工作树应干净")
+        self.assertIn("跟踪分支 v2", res.stdout)
+        self.assertIn("初始化提交点已创建", res.stdout)
+
+    def test_fresh_without_git_identity_skips_commit(self):
+        self.ident.write_text("", encoding="utf-8")
+        target = self.base / "无身份"
+        res = self.assert_ok(self.setup(target, "--kit-url", str(self.kit)))
+        self.assertIn("未配置 git user.email", res.stdout)
+        self.assertNotEqual(git(target, "rev-parse", "--verify", "HEAD").returncode, 0, "不应产生提交")
+
+    def test_fresh_no_commit(self):
+        target = self.base / "不提交"
+        self.assert_ok(self.setup(target, "--kit-url", str(self.kit), "--no-commit"))
+        self.assertNotEqual(git(target, "rev-parse", "--verify", "HEAD").returncode, 0)
+        self.assertIn("A  lwk_v2", git(target, "status", "--short").stdout, "子模块指针已暂存，等待提交")
+
+    def test_existing_project_is_not_committed(self):
+        target = self.base / "已有项目"
+        (target / "src").mkdir(parents=True)
+        (target / "src" / "main.py").write_text("print(1)\n", encoding="utf-8")
+        (target / "AGENTS.md").write_text("# 我的规范\n\n只写授权路径。\n", encoding="utf-8")
+        git(target, "init", "-b", "main")
+        git(target, "add", "-A")
+        git(target, "commit", "-q", "-m", "init")
+        head0 = git(target, "rev-parse", "HEAD").stdout
+
+        res = self.assert_ok(self.setup(target, "--kit-url", str(self.kit)))
+
+        self.assertEqual(git(target, "rev-parse", "HEAD").stdout, head0, "接入已有项目不自动提交")
+        self.assertTrue((target / "lwk_v2" / "VERSION").is_file())
+        self.assertEqual((target / "src" / "main.py").read_text(encoding="utf-8"), "print(1)\n")
+        agents = (target / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertTrue(agents.startswith("# 我的规范\n\n只写授权路径。"), "原有规范保留在前，不被模板替换")
+        self.assertIn("<!-- lwk:begin -->", agents)
+        self.assertNotIn("## 一、Git 提交规范", agents)
+        self.assertIn("git add .gitmodules lwk_v2", res.stdout)
+
+    def test_directory_with_files_but_no_repo(self):
+        target = self.base / "散目录"
+        target.mkdir()
+        (target / "notes.md").write_text("hi\n", encoding="utf-8")
+        res = self.assert_ok(self.setup(target, "--kit-url", str(self.kit)))
+        self.assertTrue((target / ".git").exists())
+        self.assertEqual((target / "notes.md").read_text(encoding="utf-8"), "hi\n")
+        self.assertNotEqual(git(target, "rev-parse", "--verify", "HEAD").returncode, 0, "有既有内容时不做 git add -A")
+        self.assertIn("git add .gitmodules lwk_v2", res.stdout)
+
+    def test_rerun_is_idempotent(self):
+        target = self.base / "重跑"
+        self.assert_ok(self.setup(target, "--kit-url", str(self.kit)))
+        head0 = git(target, "rev-parse", "HEAD").stdout
+
+        res = self.assert_ok(self.setup(target, "--kit-url", str(self.kit)))
+
+        self.assertIn("已存在，跳过添加", res.stdout)
+        self.assertEqual(git(target, "rev-parse", "HEAD").stdout, head0)
+        self.assertEqual(git(target, "status", "--porcelain").stdout, "")
+
+    def test_stdin_invocation(self):
+        target = self.base / "管道"
+        self.assert_ok(self.setup(target, "--kit-url", str(self.kit), via_stdin=True))
+        self.assertTrue((target / "lwk_v2" / "VERSION").is_file())
+        self.assertTrue((target / "AGENTS.md").is_file())
+
+    def test_refuses_when_kit_dir_is_occupied(self):
+        target = self.base / "占位"
+        (target / "lwk_v2").mkdir(parents=True)
+        (target / "lwk_v2" / "x.txt").write_text("x", encoding="utf-8")
+        res = self.setup(target, "--kit-url", str(self.kit))
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("不是子模块", res.stdout)
+        self.assertEqual((target / "lwk_v2" / "x.txt").read_text(encoding="utf-8"), "x", "不删除用户文件")
+
+    def test_clone_existing_workspace(self):
+        src = self.base / "源"
+        self.assert_ok(self.setup(src, "--kit-url", str(self.kit)))
+        bare = self.base / "remote.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(src), str(bare)], check=True, capture_output=True)
+
+        dst = self.base / "克隆"
+        res = self.assert_ok(self.setup(dst, "--workspace-repo", str(bare)))
+
+        self.assertTrue((dst / "lwk_v2" / "VERSION").is_file())
+        self.assertTrue((dst / ".claude" / "skills" / "lwk-dispatch" / "SKILL.md").is_file(), "sync 应恢复技能链接")
+        self.assertEqual(git(dst, "status", "--porcelain").stdout, "")
+        self.assertIn("伞仓库已克隆", res.stdout)
+
+    def test_clone_mode_requires_empty_target(self):
+        target = self.base / "非空"
+        target.mkdir()
+        (target / "a.txt").write_text("a", encoding="utf-8")
+        res = self.setup(target, "--workspace-repo", str(self.base / "nope.git"))
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("目标目录非空", res.stdout)
+        self.assertTrue((target / "a.txt").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""LWK 工作区一键接入脚本（lead-worker-kit，v2 分支）。
+
+把套件仓库以 git 子模块挂进项目仓库，并初始化工作区。协作规范、忽略规则、技能链接等
+受管文件不在本脚本里生成，而是调用子模块里的 `bin/lwk.py init`，由套件按它自己的版本生成。
+
+注意：git archive 的分支参数只决定本脚本的版本，不决定工作区跟踪的套件分支；
+后者由 --kit-ref（缺省 v2）控制。
+
+用法：
+    凭空新建一个空的伞仓库（目标目录不存在或为空）：
+        python3 setup.py ~/work/my-project
+
+    接入已有项目（目标目录已是 git 仓库，或已有文件但还不是仓库）：
+        python3 setup.py ~/work/existing-project
+
+    克隆已存在的伞仓库（含子模块）并恢复受管文件：
+        python3 setup.py ~/work/ws --workspace-repo <URL> [--workspace-branch <分支>]
+
+    目标目录缺省为当前目录；不存在则创建（含父目录）。
+    套件仓库地址缺省为 DEFAULT_KIT_URL；用内部镜像时加 --kit-url <地址>。
+
+管道执行（无需先 clone 套件仓库）：
+    托管端支持 git archive --remote（如 GitLab）时，二选一：
+        git archive --remote=<套件仓库地址> v2 docs/setup.py | tar -x -O | python3 - ~/work/my-project
+        python3 <(git archive --remote=<套件仓库地址> v2 docs/setup.py | tar -x -O) ~/work/my-project
+
+    GitHub 不支持 git archive --remote，改用原始文件地址：
+        curl -fsSL https://raw.githubusercontent.com/xiaoaf45/lead-worker-kit/v2/docs/setup.py \\
+            | python3 - ~/work/my-project
+
+    Windows / Git Bash 注意：进程替换 <(...) 对原生 Windows Python 不可用（它收到的 /dev/fd
+    路径打不开），请用上面“经标准输入喂给 python”的写法，命令名用 python 而不是 python3。
+    PowerShell：irm <原始文件地址> | python -X utf8 - <目标目录>
+
+流程（新建与接入模式）：
+    1. 目标目录不存在则创建；不是 git 仓库则 git init
+    2. 套件子模块不存在则 git submodule add -b <套件分支>；已存在则跳过
+    3. lwk init 生成受管文件与技能链接；lwk doctor 自检
+    4. 凭空新建时创建初始化提交点（--no-commit 可跳过）；接入已有项目时不自动提交，
+       只给出建议的 git add 命令，避免把项目里无关的改动一并提交
+
+流程（克隆模式）：
+    1. git clone --branch <分支>（缺省默认分支）→ 目标目录
+    2. git submodule update --init
+    3. lwk sync 恢复技能链接与受管文件；lwk doctor 自检
+
+前置要求：Python 3.9 及以上、git。
+"""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+# ─── 常量 ────────────────────────────────────────────────
+
+DEFAULT_KIT_URL = "https://github.com/xiaoaf45/lead-worker-kit.git"
+DEFAULT_KIT_REF = "v2"
+DEFAULT_KIT_NAME = "lwk_v2"
+MIN_PYTHON = (3, 9)
+
+# ─── 输出工具 ────────────────────────────────────────────
+
+
+def _c(code: str, text: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if sys.stdout.isatty() else text
+
+
+def info(msg: str) -> None:
+    print(_c("36", f"ℹ {msg}"))
+
+
+def warn(msg: str) -> None:
+    print(_c("33", f"⚠ {msg}"))
+
+
+def error(msg: str) -> None:
+    print(_c("31", f"✖ {msg}"))
+
+
+def step(msg: str) -> None:
+    print(_c("32", f"✔ {msg}"))
+
+
+def run(cmd: list[str], cwd: Path | None = None, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
+    print(_c("2", f"  $ {' '.join(cmd)}"))
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        capture_output=capture,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if check and proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"命令失败 (rc={proc.returncode}): {' '.join(cmd)}" + (f"\n{detail}" if detail else ""))
+    return proc
+
+
+# ─── git 小工具 ──────────────────────────────────────────
+
+
+def is_local_url(url: str) -> bool:
+    return bool(re.match(r"^[A-Za-z]:[\\/]", url)) or url.startswith(("./", "../")) or os.path.isabs(url)
+
+
+def git_prefix(url: str) -> list[str]:
+    """本机路径的仓库需要放开 file 协议限制（Git 2.38+ 默认禁止）。"""
+    return ["-c", "protocol.file.allow=always"] if is_local_url(url) else []
+
+
+def declared_submodules(repo_root: Path) -> dict[str, tuple[str, str, str]]:
+    """解析 .gitmodules：path → (name, url, branch)。"""
+    gm = repo_root / ".gitmodules"
+    if not gm.is_file():
+        return {}
+    cp = configparser.ConfigParser(interpolation=None)
+    try:
+        cp.read(gm, encoding="utf-8")
+    except (configparser.Error, UnicodeDecodeError):
+        return {}
+    decl: dict[str, tuple[str, str, str]] = {}
+    for sec in cp.sections():
+        name = sec.split('"')[1] if '"' in sec else sec
+        decl[cp.get(sec, "path", fallback="")] = (
+            name,
+            cp.get(sec, "url", fallback=""),
+            cp.get(sec, "branch", fallback=""),
+        )
+    return decl
+
+
+def find_kit(target: Path, default_name: str) -> str:
+    """在 .gitmodules 里找含 bin/lwk.py 的子模块；找不到用缺省名。"""
+    for sub_path in declared_submodules(target):
+        if (target / sub_path / "bin" / "lwk.py").is_file():
+            return sub_path
+    return default_name
+
+
+# ─── 步骤 1：仓库 ────────────────────────────────────────
+
+
+def ensure_repo(target: Path) -> bool:
+    """目标不是 git 仓库则 git init。返回本次是否为“凭空新建”（目标原先不存在或为空）。"""
+    fresh = not target.exists() or not any(target.iterdir())
+    target.mkdir(parents=True, exist_ok=True)
+
+    if not (target / ".git").exists():
+        parent = run(["git", "-C", str(target), "rev-parse", "--show-toplevel"], check=False, capture=True)
+        if parent.returncode == 0 and parent.stdout.strip():
+            info(f"目标目录位于另一个 git 仓库之内（{parent.stdout.strip()}），在此建立独立仓库")
+        init = run(["git", "-C", str(target), "init", "-b", "main"], check=False)
+        if init.returncode != 0:  # Git 2.28 之前不支持 -b
+            run(["git", "-C", str(target), "init"])
+            run(["git", "-C", str(target), "symbolic-ref", "HEAD", "refs/heads/main"])
+        step("git 仓库已初始化（分支 main）")
+    return fresh
+
+
+# ─── 步骤 2：套件子模块 ──────────────────────────────────
+
+
+def ensure_submodule(target: Path, url: str, ref: str, name: str) -> None:
+    kit = target / name
+    if (kit / ".git").exists():
+        info(f"套件子模块 {name}/ 已存在，跳过添加")
+        return
+
+    decl = declared_submodules(target)
+    if name in decl:
+        # .gitmodules 已声明但尚未检出（例如克隆后没有初始化子模块）
+        run(["git", "-C", str(target), *git_prefix(decl[name][1]), "submodule", "update", "--init", name])
+        step(f"套件子模块 {name}/ 已检出")
+        return
+
+    if kit.exists() and any(kit.iterdir()):
+        error(f"{kit} 是非空目录但不是子模块。请先移走或删除它，再运行本脚本。")
+        sys.exit(1)
+
+    run(["git", "-C", str(target), *git_prefix(url), "submodule", "add", "-b", ref, url, name])
+    step(f"套件子模块 {name}/ 已添加（跟踪分支 {ref}）")
+
+
+# ─── 步骤 3：交给套件初始化与自检 ────────────────────────
+
+
+def lwk(target: Path, kit_name: str, *args: str, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
+    cli = target / kit_name / "bin" / "lwk.py"
+    if not cli.is_file():
+        error(f"找不到套件入口 {cli}，子模块可能没有完整检出。")
+        sys.exit(1)
+    python = sys.executable or "python3"
+    return run([python, "-X", "utf8", str(cli), *args], cwd=target, check=check, capture=capture)
+
+
+# ─── 步骤 4：初始化提交点（仅凭空新建） ──────────────────
+
+
+def initial_commit(target: Path, kit_ref: str) -> None:
+    ident = run(["git", "-C", str(target), "config", "user.email"], check=False, capture=True)
+    if ident.returncode != 0 or not ident.stdout.strip():
+        warn("未配置 git user.email，跳过初始化提交。配置后执行：git add -A && git commit")
+        return
+    run(["git", "-C", str(target), "add", "-A"])
+    staged = run(["git", "-C", str(target), "diff", "--cached", "--quiet"], check=False, capture=True)
+    if staged.returncode == 0:
+        info("无待提交内容，跳过初始化提交")
+        return
+    run(["git", "-C", str(target), "commit", "-q", "-m", f"chore: 初始化工作区（LWK {kit_ref}）"])
+    step("初始化提交点已创建")
+
+
+def init_and_check(target: Path, kit_name: str, name: str | None, profile: str) -> list[str]:
+    """运行 lwk init --json 与 doctor。返回本次新生成或改动的受管文件。"""
+    args = ["init", "--json", "--profile", profile]
+    if name:
+        args += ["--name", name]
+    res = lwk(target, kit_name, *args, capture=True)
+    try:
+        changed = json.loads(res.stdout).get("changed", [])
+    except ValueError:
+        changed = []
+    if lwk(target, kit_name, "doctor", check=False).returncode != 0:
+        error("自检未通过，见上方 [FAIL] 项")
+        sys.exit(1)
+    return changed
+
+
+# ─── 克隆模式 ────────────────────────────────────────────
+
+
+def clone_workspace(target: Path, repo: str, branch: str | None) -> None:
+    if target.exists() and any(target.iterdir()):
+        error(f"目标目录非空：{target}（克隆模式要求目标为空，请换目录或先清理）")
+        sys.exit(1)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    cmd = ["git", "clone"]
+    if branch:
+        cmd += ["-b", branch]
+    cmd += [repo, str(target)]
+    run(cmd)
+    step(f"伞仓库已克隆{f'（branch={branch}）' if branch else '（默认分支）'}")
+
+    decl = declared_submodules(target)
+    if not decl:
+        info("伞仓库没有 .gitmodules（无子模块）")
+        return
+    for sub_path, (_, sub_url, _) in decl.items():
+        run(["git", "-C", str(target), *git_prefix(sub_url), "submodule", "update", "--init", sub_path])
+    step(f"子模块已检出（{len(decl)} 个：{', '.join(sorted(decl))}）")
+
+
+# ─── main ────────────────────────────────────────────────
+
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):  # 输出被重定向到非 UTF-8 管道时不因符号编码失败
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+    parser = argparse.ArgumentParser(description="LWK 工作区一键接入：挂套件子模块并初始化工作区")
+    parser.add_argument("target", nargs="?", default=".", help="目标目录（缺省当前目录）；不存在则创建")
+    parser.add_argument("--kit-url", default=DEFAULT_KIT_URL, help=f"套件仓库地址（缺省 {DEFAULT_KIT_URL}）")
+    parser.add_argument("--kit-ref", default=DEFAULT_KIT_REF, help=f"工作区跟踪的套件分支或标签（缺省 {DEFAULT_KIT_REF}）")
+    parser.add_argument("--kit-name", default=DEFAULT_KIT_NAME, help=f"套件子模块目录名（缺省 {DEFAULT_KIT_NAME}）")
+    parser.add_argument("--name", default=None, help="工作区名称（缺省目录名）")
+    parser.add_argument("--profile", default="generic", help="目录骨架（缺省 generic）")
+    parser.add_argument("--no-commit", action="store_true", help="凭空新建时不创建初始化提交点")
+    parser.add_argument("--workspace-repo", default=None, help="克隆已存在的伞仓库 URL；指定后进入克隆模式")
+    parser.add_argument("--workspace-branch", default=None, help="伞仓库分支（缺省用远端默认分支）")
+    args = parser.parse_args()
+
+    target = Path(args.target).resolve()
+    clone_mode = bool(args.workspace_repo)
+    mode_label = f"克隆已有伞仓库 {args.workspace_repo}" if clone_mode else "新建或接入工作区"
+
+    print(_c("1", f"=== LWK 工作区接入 → {target}（{mode_label}，套件分支={args.kit_ref}）==="))
+
+    if sys.version_info < MIN_PYTHON:
+        error(f"Python 版本过低：{sys.version.split()[0]}（套件要求 {MIN_PYTHON[0]}.{MIN_PYTHON[1]} 及以上）")
+        return 1
+    if shutil.which("git") is None:
+        error("未找到 git。请先安装 git 并加入 PATH。")
+        return 1
+
+    try:
+        if clone_mode:
+            clone_workspace(target, args.workspace_repo, args.workspace_branch)
+            kit_name = find_kit(target, args.kit_name)
+            lwk(target, kit_name, "sync")
+            if lwk(target, kit_name, "doctor", check=False).returncode != 0:
+                error("自检未通过，见上方 [FAIL] 项")
+                return 1
+            uncommitted = False
+        else:
+            fresh = ensure_repo(target)
+            ensure_submodule(target, args.kit_url, args.kit_ref, args.kit_name)
+            changed = init_and_check(target, args.kit_name, args.name, args.profile)
+            if fresh and not args.no_commit:
+                initial_commit(target, args.kit_ref)
+                uncommitted = False
+            else:
+                uncommitted = not fresh
+    except KeyboardInterrupt:
+        error("用户中断")
+        return 130
+    except PermissionError as e:
+        error(f"目标目录不可写：{e}")
+        error("命令末尾的路径需要替换为实际可写目录，例如 ~/work/my-project（请勿照抄示例占位路径）")
+        return 1
+    except (OSError, RuntimeError) as e:
+        error(str(e))
+        return 1
+
+    print()
+    step("完成。下一步：")
+    info(f"  1. cd {target}")
+    if clone_mode:
+        info("  2. 开始工作；提交前运行 python -X utf8 lwk_v2/bin/lwk.py doctor")
+    elif uncommitted:
+        paths = " ".join([".gitmodules", args.kit_name, *sorted(changed)])
+        info("  2. LWK 生成的文件尚未提交（项目里若有其他未提交改动，不会被带上）：")
+        info(f"     git add {paths}")
+        info("     git commit -m \"chore: 接入 LWK 套件\"")
+    else:
+        info("  2. 在 MAP.md 写明工作区的用途与当前在途事项")
+        info("  3. 提交前运行 python -X utf8 lwk_v2/bin/lwk.py doctor")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
