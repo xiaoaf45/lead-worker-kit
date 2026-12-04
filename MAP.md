@@ -16,7 +16,7 @@
 | [templates/claude.md](templates/claude.md) | CLAUDE.md 入口桥接 |
 | [templates/map.md](templates/map.md) | 工作区地图初稿 |
 | [templates/config.json](templates/config.json) | `.lwk/config.json` 初稿 |
-| [templates/skills/lwk-dispatch/SKILL.md](templates/skills/lwk-dispatch/SKILL.md) | 安装到工作区的调度技能模板 |
+| [templates/skills/lwk-dispatch/SKILL.md](templates/skills/lwk-dispatch/SKILL.md) | 安装到工作区的派单与执行规程（技能模板）：铁律、Lead 派单、worker 执行与交件、记忆闭环 |
 | [memory/global_pitfalls.jsonl](memory/global_pitfalls.jsonl) · [GLOBAL_PITFALLS.md](memory/GLOBAL_PITFALLS.md) | 跨项目通用坑库（v1 格式，待迁移） |
 | [packs/](packs/) · [workflows/](workflows/) | v1 的可选角色包与批处理模板（去留待定） |
 | [tests/test_install.py](tests/test_install.py) · [tests/test_setup.py](tests/test_setup.py) | init / sync / doctor 行为测试（24 项）；一键接入脚本行为测试（12 项） |

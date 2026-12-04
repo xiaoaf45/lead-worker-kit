@@ -124,6 +124,12 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("git -C lwk_v2 switch v2 && git -C lwk_v2 pull --ff-only", agents)
         self.assertIn("推送前先经用户确认", agents, "推送套件分支前要先经用户确认")
         self.assertNotIn("只读", agents[agents.index(AGENTS_BEGIN):], "托管段不再把套件写成只读")
+        self.assertIn("规程见 `.agents/skills/lwk-dispatch`", agents, "托管段指向派单与执行规程")
+
+        skill = (self.ws / SKILL_REL).read_text(encoding="utf-8")
+        self.assertIn("## 2 Lead：派单", skill)
+        self.assertIn("## 3 Worker：执行与交件", skill)
+        self.assertNotIn("安装与同步", skill, "技能只讲派单与执行；安装与同步在 README 与 AGENTS.md")
 
         rendered = "".join((self.ws / f).read_text(encoding="utf-8") for f in MANAGED_FILES if f.endswith((".md", ".json")))
         self.assertNotIn("${", rendered, "模板占位符没有全部替换")
