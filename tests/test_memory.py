@@ -477,6 +477,33 @@ class MemoryTests(unittest.TestCase):
             f.write("不是 JSON 的一行\n" + json.dumps({"id": "PIT-001"}) + "\n")
         self.assertEqual(mem.load_usage(self.ws)["PIT-001"]["days"], 1, "坏行与缺日期的行跳过，不挡住整理")
 
+    def test_load_usage_counts_days_not_lines(self):
+        today = date.today().isoformat()
+        yesterday = (date.today() - timedelta(days=1)).isoformat()
+        self.add_usage("PIT-001", yesterday, yesterday, yesterday, today, today)  # 并发追加或 git 合并出的重复行
+        self.add_usage("PIT-002", today, yesterday)
+        self.assertEqual(
+            mem.load_usage(self.ws),
+            {
+                "PIT-001": {"days": 2, "first": yesterday, "last": today},
+                "PIT-002": {"days": 2, "first": yesterday, "last": today},
+            },
+        )
+
+    def test_same_day_duplicates_do_not_make_a_card_harden(self):
+        today = date.today().isoformat()
+        self.add("pitfall", "只用过一天的坑", "--keywords", "高频", "--body", BODY)
+        self.add_usage("PIT-001", today, today, today, today)
+        self.assertEqual(mem.review(self.ws)["harden"], [], "天数按不同的日子算，重复行凑不够 HARDEN_DAYS")
+
+    def test_record_hits_tolerates_lines_that_are_not_objects(self):
+        self.add("pitfall", "克隆后技能链接是断的", "--keywords", "链接", "--body", BODY)
+        usage = self.card_dir() / mem.USAGE_FILE
+        usage.parent.mkdir(parents=True, exist_ok=True)
+        usage.write_text('123\n[1]\n"文本"\n{"id": ["PIT-001"], "date": "2026-01-01"}\n', encoding="utf-8")
+        mem.recall(self.ws, query=["链接"], origin="project")
+        self.assertEqual(mem.load_usage(self.ws)["PIT-001"]["days"], 1, "合法 JSON 但不是对象的行不当命中记录，也不挡住记录")
+
     # ───────────────────────── 整理：review ─────────────────────────
 
     def set_dates(self, card_id: str, day: str) -> None:

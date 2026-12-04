@@ -17,7 +17,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from . import KIT_ROOT, norm_posix
 from .files import write_bytes
@@ -601,23 +601,25 @@ def usage_path(ws: Path) -> Path:
 
 
 def load_usage(ws: Path) -> Dict[str, Dict[str, Any]]:
-    """各张卡的召回命中：{编号: {"days": 命中过多少天, "first": 首次, "last": 最近}}。"""
-    usage: Dict[str, Dict[str, Any]] = {}
+    """各张卡的召回命中：{编号: {"days": 命中过多少天, "first": 首次, "last": 最近}}。
+
+    按天去重，不按行累加：命中记录会被并发追加或 git 合并出同一天的重复行，按行数算会虚增天数，
+    把只用过一天的坑卡凑成“该转硬检查”。
+    """
+    days: Dict[str, Set[str]] = {}
     path = usage_path(ws)
     if not path.is_file():
-        return usage
+        return {}
     for line in path.read_text(encoding="utf-8").splitlines():
         try:
             rec = json.loads(line)
         except ValueError:
             continue  # 命中记录是辅助信息，坏一行不该挡住召回与整理
-        if not isinstance(rec, dict) or not rec.get("id") or not rec.get("date"):
+        if not isinstance(rec, dict) or not isinstance(rec.get("id"), str) or not isinstance(rec.get("date"), str):
             continue
-        u = usage.setdefault(rec["id"], {"days": 0, "first": rec["date"], "last": rec["date"]})
-        u["days"] += 1
-        u["first"] = min(u["first"], rec["date"])
-        u["last"] = max(u["last"], rec["date"])
-    return usage
+        if rec["id"] and rec["date"]:
+            days.setdefault(rec["id"], set()).add(rec["date"])
+    return {card_id: {"days": len(seen), "first": min(seen), "last": max(seen)} for card_id, seen in days.items()}
 
 
 def record_hits(ws: Path, rows: Sequence[Dict[str, Any]], stage: Optional[str], query: Sequence[str]) -> int:
@@ -636,8 +638,9 @@ def record_hits(ws: Path, rows: Sequence[Dict[str, Any]], stage: Optional[str], 
                 rec = json.loads(line)
             except ValueError:
                 continue
-            if rec.get("date") == today:
-                recorded.add(rec.get("id"))
+            if not isinstance(rec, dict) or rec.get("date") != today or not isinstance(rec.get("id"), str):
+                continue
+            recorded.add(rec["id"])
     path.parent.mkdir(parents=True, exist_ok=True)
     n = 0
     with path.open("a", encoding="utf-8", newline="\n") as f:
