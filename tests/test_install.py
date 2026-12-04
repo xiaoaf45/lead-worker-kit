@@ -744,6 +744,52 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertEqual(workspace_context(cfg)["cli"], expected)
 
 
+class PacksAndWorkflowsTests(unittest.TestCase):
+    """W4.4 的资产瘦身断言：活跃资产零 v1 引用，领域包归档且注明非活跃契约。"""
+
+    V1_MARKS = (
+        "lwk pack",
+        "lwk accept",
+        "HANDOFF.md",
+        "DECISIONS.md",
+        "LPIT",
+        "t3_role",
+        "pendingDecisions",
+        "receipt.json",
+        "forbidEngine",
+        "model_tier",
+        "default_isolation",
+        "memoryChecks",
+        "candidatePitfalls",
+        "T3 ",
+        "delegate_task",
+        "F:/lead-worker-kit",
+        "F:\\lead-worker-kit",
+    )
+
+    def test_active_assets_have_no_v1_references(self):
+        bases = (KIT_ROOT / "packs" / "core", KIT_ROOT / "workflows")
+        files = [p for base in bases for p in base.rglob("*") if p.is_file() and p.suffix in (".md", ".py", ".js", ".json")]
+        self.assertGreater(len(files), 8, "活跃资产应存在")
+        for path in files:
+            text = path.read_text(encoding="utf-8")
+            for mark in self.V1_MARKS:
+                self.assertNotIn(mark, text, f"{path.relative_to(KIT_ROOT)} 仍含 v1 引用 {mark!r}")
+        self.assertIn("lwk pkg create", (KIT_ROOT / "packs/core/roles/lead.md").read_text(encoding="utf-8"), "角色对齐 v2 命令")
+        self.assertIn("args?.model", (KIT_ROOT / "workflows/parallel-extract.js").read_text(encoding="utf-8"), "工作流支持调档位")
+
+    def test_domain_packs_are_archived(self):
+        self.assertEqual(sorted(p.name for p in (KIT_ROOT / "packs").iterdir()), ["core"], "packs 只剩 core")
+        legacy = KIT_ROOT / "docs" / "legacy-packs"
+        self.assertEqual(
+            sorted(p.name for p in legacy.iterdir() if p.is_dir()),
+            ["data-ai", "planning", "research", "swe"],
+        )
+        readme = (legacy / "README.md").read_text(encoding="utf-8")
+        self.assertIn("灵感参考", readme)
+        self.assertIn("非活跃契约", readme)
+
+
 class PatternTests(unittest.TestCase):
     def test_match_pattern(self):
         hits = {

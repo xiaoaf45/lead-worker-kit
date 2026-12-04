@@ -14,7 +14,8 @@ const normPath = (p) => String(p ?? '').trim().replace(/\\/g, '/').replace(/^\.\
 const FILES = (args?.files ?? []).map(normPath).filter(Boolean)
 const MIN_YEAR = args?.minYear ?? null // 例如传 2024 即可开启时效硬拦截，传 null 则不限年份
 const PER_FILE_CAP = args?.perFileVerifyCap ?? 5
-const AGENT_TYPE = args?.agentType ?? 'source-collector'
+const MODEL = args?.model ?? 'flash' // 高扇出的采集与初筛用低成本档位即可
+const AGENT_TYPE = args?.typeName ?? args?.agentType ?? 'research'
 const POOL_NAME = args?.pool ?? 'lwk-extract-pool'
 
 if (!FILES.length) {
@@ -63,7 +64,7 @@ const rawSlices = await parallel(
         `性质分类（fact / inference / assumption）、是否含数值或价格 hasNumericOrPrice、` +
         `以及数据真实统计/报告/报价所属年份 dataPeriodYear（非转载日期，原文未注明填 null）。` +
         `原文缺失、口径矛盾或未说明之处一律写入 gaps，严禁臆测补齐。`,
-      { label: `采集:${f}`, agentType: AGENT_TYPE, pool: POOL_NAME, schema: EXTRACT_SCHEMA, phase: '并行采集' }
+      { label: `采集:${f}`, agentType: AGENT_TYPE, model: MODEL, pool: POOL_NAME, schema: EXTRACT_SCHEMA, phase: '并行采集' }
     )
   )
 )
@@ -123,7 +124,7 @@ const verdicts = await parallel(
       `你在独立上下文中执行对抗式核查，默认试图反驳以下主张：\n` +
         `主张：${c.text}\n原件定位：${c.file} @ ${c.locator}（标注类型：${c.kind}）\n` +
         `核对原文：若指定位置无支撑、忽略限定条件、或把假设写成了既成事实，判 refuted=true；不确定亦判 refuted=true 并说明原因。`,
-      { label: `反驳:${c.id}`, agentType: 'adversarial-fact-checker', pool: POOL_NAME, schema: VERDICT_SCHEMA, phase: '反驳初筛' }
+      { label: `反驳:${c.id}`, agentType: 'adversarial-fact-checker', model: MODEL, pool: POOL_NAME, schema: VERDICT_SCHEMA, phase: '反驳初筛' }
     ).then((v) => ({ claim: c, verdict: v }))
   )
 )

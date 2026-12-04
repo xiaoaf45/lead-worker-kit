@@ -1,10 +1,11 @@
 """Antigravity `run_workflow` 版通用多源并行取证与均衡反驳流水线（与 parallel-extract.js 协议同构）。
 
-调用示例：
+调用示例（ScriptPath 换成你检出里的实际路径）：
 run_workflow(
-    ScriptPath="F:/lead-worker-kit/workflows/parallel-extract.py",
+    ScriptPath="<本套件检出>/workflows/parallel-extract.py",
     Description="多源并行取证与时效硬闸过滤",
-    Args={"files": ["docs/a.md", "docs/b.md"], "minYear": 2024, "perFileVerifyCap": 5}
+    Args={"files": ["docs/a.md", "docs/b.md"], "minYear": 2024, "perFileVerifyCap": 5,
+          "model": "flash", "typeName": "research"}
 )
 """
 
@@ -17,6 +18,8 @@ def norm_path(p):
 files = [norm_path(f) for f in (args or {}).get("files", []) if str(f).strip()]
 min_year = (args or {}).get("minYear", None)
 per_file_cap = int((args or {}).get("perFileVerifyCap", 5))
+model = (args or {}).get("model", "flash")  # 高扇出的采集与初筛用低成本档位即可
+type_name = (args or {}).get("typeName", "research")
 
 EXTRACT_SCHEMA = {
     "type": "object",
@@ -58,6 +61,8 @@ raw_slices = await parallel(
         f"只读 {f}，按结构化 Schema 抽取主张、精确行号/章节定位、分类（fact/inference/assumption）及数据真实所属年份（未知填 null）；缺口填入 gaps，禁止臆造。",
         schema=EXTRACT_SCHEMA,
         role=f"采集:{f}",
+        model=model,
+        type_name=type_name,
     ),
 )
 
@@ -102,6 +107,8 @@ judged = await parallel(
         f"在独立上下文默认试图反驳以下主张：\n主张：{c['text']}\n来源：{c['file']} @ {c['locator']} ({c['kind']})\n若原文无依据或混淆假设与事实，判 refuted=true。",
         schema=VERDICT_SCHEMA,
         role=f"反驳:{c['id']}",
+        model=model,
+        type_name=type_name,
     ),
 )
 

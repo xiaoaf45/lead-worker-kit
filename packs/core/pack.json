@@ -1,6 +1,6 @@
 {
   "name": "core",
-  "version": "1.1.0",
-  "description": "通用四元角色底座（Lead 主控编排 / Builder 唯一写入 / Challenger 异构盲审 / Integrator 集成合入），任何工程与研究工作区开箱即用。",
+  "version": "2.0.0",
+  "description": "通用四元角色底座（Lead 主控编排 / Builder 唯一写入 / Challenger 独立盲审 / Integrator 集成合入），对齐 v2 的 lwk pkg／inbox／memory 命令闭环，任何工程与研究工作区开箱即用。",
   "roles": ["lead", "builder", "challenger", "integrator"]
 }

@@ -4,6 +4,8 @@ items = [str(x).strip() for x in (args or {}).get("items", []) if str(x).strip()
 target_files = [str(p).replace("\\", "/") for p in (args or {}).get("targetFiles", [])]
 required_aspects = (args or {}).get("requiredAspects", ["正常路径", "异常/边界处理", "验证断言/测试用例"])
 batch_size = max(1, int((args or {}).get("batchSize", 10)))
+model = (args or {}).get("model", "flash")  # 高扇出核查用低成本档位即可
+type_name = (args or {}).get("typeName", "research")
 
 phase("分母切分")
 batches = [
@@ -40,6 +42,8 @@ results = await parallel(
         f"只读核查 {target_files}，逐项检查批次 {b['batchId']} 条目 {b['slice']} 是否完整覆盖 {required_aspects}；严禁漏项。",
         schema=AUDIT_SCHEMA,
         role=f"核查:{b['batchId']}",
+        model=model,
+        type_name=type_name,
     ),
 )
 

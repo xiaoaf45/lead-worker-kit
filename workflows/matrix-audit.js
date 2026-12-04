@@ -14,6 +14,8 @@ const TARGET_DOCS = (args?.targetFiles ?? []).map((p) => String(p).replace(/\\/g
 const REQUIRED_ASPECTS = args?.requiredAspects ?? ['正常路径', '异常/边界处理', '验证断言/测试用例']
 const BATCH_SIZE = Math.max(1, args?.batchSize ?? 10)
 const POOL_NAME = args?.pool ?? 'lwk-audit-pool'
+const MODEL = args?.model ?? 'flash' // 高扇出核查用低成本档位即可
+const AGENT_TYPE = args?.typeName ?? 'research'
 
 if (!ITEMS.length) {
   return { error: 'args.items 不能为空，必须提供明确的全分母条目列表' }
@@ -58,7 +60,7 @@ const batchResults = await parallel(
         `待核条目：${b.slice.join(', ')}\n` +
         `每项必须同时具备以下要素才可判 passed=true：[${REQUIRED_ASPECTS.join('、')}]。\n` +
         `严禁漏掉本批任何一项；缺任一要素则 passed=false 并填入 missingAspects。`,
-      { label: `核查:${b.batchId}`, pool: POOL_NAME, schema: AUDIT_SCHEMA, phase: '并发核查' }
+      { label: `核查:${b.batchId}`, agentType: AGENT_TYPE, model: MODEL, pool: POOL_NAME, schema: AUDIT_SCHEMA, phase: '并发核查' }
     )
   )
 )
