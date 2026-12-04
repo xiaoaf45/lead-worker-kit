@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -56,9 +57,16 @@ class AntigravityAdapter(HarnessAdapter):
         return str(call.get("name") or ""), (args if isinstance(args, dict) else {})
 
     @staticmethod
-    def _group(cli_cmd: str) -> Dict[str, Any]:
+    def _hook_cli(cli_cmd: str) -> str:
+        """Antigravity 运行 hook 命令时，工作目录是 hooks.json 所在的 <工作区>/.agents/，不是工作区根：
+        子模块方式的相对命令要带 ../ 才能指到套件；全局安装的 lwk 不受影响。"""
+        m = re.fullmatch(r"python -X utf8 (\S+)/bin/lwk\.py", cli_cmd)
+        return f"python -X utf8 ../{m.group(1)}/bin/lwk.py" if m else cli_cmd
+
+    @classmethod
+    def _group(cls, cli_cmd: str) -> Dict[str, Any]:
         """LWK 占用的 hook 组。SessionStart 与 Stop 是扁平列表，PreToolUse 用 matcher 加 hooks 数组。"""
-        hook = f"{cli_cmd} hook antigravity"
+        hook = f"{cls._hook_cli(cli_cmd)} hook antigravity"
         return {
             "SessionStart": [{"type": "command", "command": f"{hook} SessionStart"}],
             "PreToolUse": [
@@ -109,12 +117,16 @@ class AntigravityAdapter(HarnessAdapter):
     def dispatch_guide(self, ctx: Dict[str, str]) -> str:
         return (
             "### 在 Antigravity 里派单\n\n"
-            "- **派发**：用 `invoke_subagent` 起子代理。工作区取 `branch` 是独立的 git worktree，会改文件的"
-            " worker 用它；取 `share` 与其他子代理共用目录，只给写入范围互不重叠的包；`inherit` 沿用父工作区。\n"
-            "- **只读复核**：子代理定义里的 `tools` 只列读类工具（如 `read_file`），不列 `write_file`、"
-            "`edit_file`、`run_command`。\n"
-            "- **高扇出**：同构的小任务用 `/run-workflow`，由代理写脚本并行起子代理；多代理协同用 `/swarm`。\n"
-            "- **盲审**：子代理的 `model` 只能选档位，指定不了另一家的模型。要跨引擎盲审，由 Lead 在另一个"
-            "宿主里发起；单宿主环境用独立干净上下文加只读的 challenger。\n"
-            f"- **Hook**：启用后由 `{ctx['cli']} sync` 维护 `{HOOK_FILE}` 里的 `{GROUP}` 组，别的组不动。"
+            "- **派发**：用 `invoke_subagent` 起子代理。工作区取值：`inherit` 沿用父工作区；`branch` 是"
+            "独立的克隆；`share` 是共享底层仓库存储的独立工作副本。会改文件的 worker 用 `branch` 或"
+            "`share`；`share` 仍各是各的工作副本，写入范围互不重叠的包才能共用。\n"
+            "- **只读复核**：静态角色文件（`.agents/agents/*.md`）在 frontmatter 的 `tools` 只列读类工具"
+            "（如 `read_file`），不列 `write_file`、`edit_file`、`run_command`；动态创建用 `define_subagent`，"
+            "传 `EnableWriteTools=False` 关掉写工具。\n"
+            "- **高扇出**：同构的小任务用 `run_workflow` 工具（对应 `/run-workflow` 技能），由代理写脚本"
+            "并行起子代理；多代理协同用 `/swarm`。\n"
+            "- **盲审**：子代理的 `model` 只能选档位（inherit／flash／pro），指定不了另一家的模型。要跨"
+            "引擎盲审，由 Lead 在另一个宿主里发起；单宿主环境用独立干净上下文加只读的 challenger。\n"
+            f"- **Hook**：启用后由 `{ctx['cli']} sync` 维护 `{HOOK_FILE}` 里的 `{GROUP}` 组，别的组不动；"
+            "命令按 hook 的工作目录（.agents/）写成相对路径。"
         )

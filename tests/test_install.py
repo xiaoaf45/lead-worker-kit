@@ -578,8 +578,9 @@ class WorkspaceTests(unittest.TestCase):
         cfg["hooksEnabled"] = True
         self.write_config(cfg)
         res = sync_workspace(self.ws)
-        for rel in (".agents/hooks.json", ".claude/settings.json", ".claude/hooks.lwk.json"):
+        for rel in (".agents/hooks.json", ".claude/settings.json"):
             self.assertIn(rel, res.changed, rel)
+        self.assertFalse((self.ws / ".claude" / "hooks.lwk.json").exists(), "不再生成宿主不读的留底文件，.claude/ 保持干净")
         self.assertEqual(self.check("hooks")["status"], "ok")
         self.assertEqual(sync_workspace(self.ws).changed, [], "再同步一次无改动")
 
@@ -593,7 +594,6 @@ class WorkspaceTests(unittest.TestCase):
         cfg["hooksEnabled"] = False
         self.write_config(cfg)
         res = sync_workspace(self.ws)
-        self.assertFalse((self.ws / ".claude" / "hooks.lwk.json").exists(), "停用后留底文件删除")
         self.assertFalse((self.ws / ".agents" / "hooks.json").exists(), "停用后 hooks.json 里只剩 LWK 的组：整个文件删除")
         data = json.loads((self.ws / ".claude" / "settings.json").read_text(encoding="utf-8"))
         self.assertEqual(

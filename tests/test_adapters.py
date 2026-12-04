@@ -29,10 +29,11 @@ from lwk.adapters import (  # noqa: E402
     normalize_event,
 )
 from lwk.adapters.antigravity import GROUP, HOOK_FILE, TOOL_MATCHER, AntigravityAdapter  # noqa: E402
-from lwk.adapters.claude_code import REFERENCE_FILE, SETTINGS_FILE, ClaudeCodeAdapter  # noqa: E402
+from lwk.adapters.claude_code import SETTINGS_FILE, ClaudeCodeAdapter  # noqa: E402
 from lwk.adapters.generic import GenericAdapter  # noqa: E402
 
 CLI = "python -X utf8 lwk_v2/bin/lwk.py"
+CLI_FOR_HOOK = "python -X utf8 ../lwk_v2/bin/lwk.py"  # Antigravity 的 hook 工作目录是 .agents/，相对命令带 ../
 CLI_IN_PROJECT = 'python -X utf8 "${CLAUDE_PROJECT_DIR}/lwk_v2/bin/lwk.py"'
 BAD_STDIN = ("", "   ", "not json", "123", "[1]", '"x"', "{}", "null", '{"toolCall": "x", "tool_input": 5}')
 CAPABILITY_FLAGS = (
@@ -177,11 +178,20 @@ class AntigravityProtocolTests(AdapterTestBase):
         data = json.loads(files[HOOK_FILE])
         self.assertEqual(data["my-linter"], mine["my-linter"])
         group = data[GROUP]
-        self.assertEqual(group["SessionStart"], [{"type": "command", "command": f"{CLI} hook antigravity SessionStart"}])
-        self.assertEqual(group["PreToolUse"], [{"matcher": TOOL_MATCHER, "hooks": [{"type": "command", "command": f"{CLI} hook antigravity PreToolUse", "timeout": 10}]}])
-        self.assertEqual(group["Stop"], [{"type": "command", "command": f"{CLI} hook antigravity Stop", "timeout": 10}])
+        self.assertEqual(group["SessionStart"], [{"type": "command", "command": f"{CLI_FOR_HOOK} hook antigravity SessionStart"}])
+        self.assertEqual(
+            group["PreToolUse"],
+            [{"matcher": TOOL_MATCHER, "hooks": [{"type": "command", "command": f"{CLI_FOR_HOOK} hook antigravity PreToolUse", "timeout": 10}]}],
+            "hook 的工作目录是 .agents/：相对命令带 ../ 才指得到套件",
+        )
+        self.assertEqual(group["Stop"], [{"type": "command", "command": f"{CLI_FOR_HOOK} hook antigravity Stop", "timeout": 10}])
         self.write(HOOK_FILE, files[HOOK_FILE])
         self.assertEqual(self.a.hook_config_files(self.ws, CLI), files, "再生成一次内容不变")
+
+    def test_global_cli_is_used_as_is(self):
+        files = self.a.hook_config_files(self.ws, "lwk")
+        group = json.loads(files[HOOK_FILE])[GROUP]
+        self.assertEqual(group["Stop"][0]["command"], "lwk hook antigravity Stop", "全局安装的命令不带路径前缀")
 
     def test_hook_config_never_touches_an_unreadable_file(self):
         path = self.write(HOOK_FILE, "{not json")
@@ -262,7 +272,7 @@ class ClaudeCodeProtocolTests(AdapterTestBase):
             sorted(f"{CLI_IN_PROJECT} hook claude-code {e}" for e in ("SessionStart", "PreToolUse", "PreToolUse", "Stop")),
             "命令带 ${CLAUDE_PROJECT_DIR}：hook 不保证在哪个目录运行",
         )
-        self.assertEqual(json.loads(files[REFERENCE_FILE]), {"hooks": self.c._entries(CLI)}, "留底文件记的就是合并进去的条目")
+        self.assertEqual(sorted(files), [SETTINGS_FILE], "只生成设置文件这一个文件，.claude/ 目录保持干净")
         self.write(SETTINGS_FILE, files[SETTINGS_FILE])
         self.assertEqual(self.c.hook_config_files(self.ws, CLI), files, "再生成一次内容不变")
 
@@ -291,14 +301,12 @@ class ClaudeCodeProtocolTests(AdapterTestBase):
         self.write(SETTINGS_FILE, json.dumps(data))
 
         removed = self.c.removed_hook_files(self.ws)
-        self.assertEqual(removed[REFERENCE_FILE], None, "留底文件删掉")
         after = json.loads(removed[SETTINGS_FILE])
         self.assertEqual((after["hooks"], after["permissions"]), (mine, {"allow": []}))
 
         (self.ws / SETTINGS_FILE).unlink()
-        (self.ws / REFERENCE_FILE).unlink()
         self.install(self.c)
-        self.assertEqual(self.c.removed_hook_files(self.ws), {REFERENCE_FILE: None, SETTINGS_FILE: None}, "设置文件里只剩 LWK 的条目：整个文件删掉")
+        self.assertEqual(self.c.removed_hook_files(self.ws), {SETTINGS_FILE: None}, "设置文件里只剩 LWK 的条目：整个文件删掉")
 
 
 class AdapterCliTests(AdapterTestBase):

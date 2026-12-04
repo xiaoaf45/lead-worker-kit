@@ -26,7 +26,6 @@ from .base import (
 )
 
 SETTINGS_FILE = ".claude/settings.json"
-REFERENCE_FILE = ".claude/hooks.lwk.json"  # LWK 条目的留底，方便查看；宿主不读它
 MARKER = "hook claude-code"  # LWK 自己的条目都带着这一段命令
 HOST_EVENT = {"session-start": "SessionStart", "pre-write": "PreToolUse", "pre-commit": "PreToolUse", "pre-stop": "Stop"}
 
@@ -129,7 +128,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
         text, problem = merged_json(ws, SETTINGS_FILE, merge)
         if text is None:
             raise ValueError(problem)
-        return {SETTINGS_FILE: text, REFERENCE_FILE: json_text({"hooks": entries})}
+        return {SETTINGS_FILE: text}
 
     def hook_entries_ok(self, ws: Path, cli_cmd: str) -> Optional[str]:
         """只比对 LWK 装的条目（命令里带 lwk hook claude-code 的）；用户自己的条目与其顺序不参与。"""
@@ -148,8 +147,6 @@ class ClaudeCodeAdapter(HarnessAdapter):
 
     def removed_hook_files(self, ws: Path) -> Dict[str, Optional[str]]:
         out: Dict[str, Optional[str]] = {}
-        if (ws / REFERENCE_FILE).is_file():
-            out[REFERENCE_FILE] = None
         data = read_json_object(ws / SETTINGS_FILE)
         if data and isinstance(data.get("hooks"), dict):
             hooks = _strip_hooks(data["hooks"])
@@ -193,6 +190,6 @@ class ClaudeCodeAdapter(HarnessAdapter):
             "- **盲审**：子代理的 `model` 跟着本宿主的模型配置走。要跨引擎盲审，由 Lead 在另一个宿主里发起；"
             "单宿主环境用独立干净上下文加只读的 challenger。\n"
             f"- **Hook**：启用后由 `{ctx['cli']} sync` 维护 `.claude/settings.json` 里带 `lwk hook claude-code` "
-            f"的条目（只增删这些条目，别的设置不动）；`{REFERENCE_FILE}` 是这些条目的留底。设置文件里的 hook "
-            "在子代理里同样生效。"
+            "的条目（只增删这些条目，别的设置不动；不再生成别的文件，`.claude/` 目录保持干净）。设置文件里"
+            "的 hook 在子代理里同样生效。"
         )

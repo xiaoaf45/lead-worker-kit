@@ -51,9 +51,9 @@ class PkgTests(unittest.TestCase):
         git_in(self.ws, "init", "-b", "main")
         self.write("doc/a.md", "# 文档\n")
         self.write("src/a.py", "print(1)\n")
-        git_in(self.ws, "add", "-A")
-        git_in(self.ws, "commit", "-q", "-m", "init")
         add_card(self.ws, kind="protocol", title="推送前先经用户确认", body="## 要求\n\n报给用户，同意后再推。\n")
+        git_in(self.ws, "add", "-A")
+        git_in(self.ws, "commit", "-q", "-m", "init")  # 记忆卡先入库：之后包的改动判定不再受它干扰
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -209,17 +209,38 @@ class PkgTests(unittest.TestCase):
 
         git_in(self.ws, "add", "-A")
         git_in(self.ws, "commit", "-q", "-m", "worker 中途提交")
-        git_in(self.ws, "mv", "src/a.py", "src/z.py")  # 白名单外的改名：只看新路径
+        git_in(self.ws, "mv", "src/a.py", "src/z.py")  # 白名单外的改名：新旧路径都要拦，防“改名挪进白名单”逃逸
         rep = pkg.check_pkg(self.ws, PKG)
         detail = next(c for c in rep["checks"] if c["name"] == "changes")["detail"]
         self.assertIn("src/z.py", detail)
-        self.assertNotIn("src/a.py", detail, "改名按新路径算一遍就够")
+        self.assertIn("src/a.py", detail, "改名的原路径也要算改动")
         self.create("pkg-t2", tier="S", role="builder", goal="x", allow=["doc/**"])
-        git_in(self.ws, "mv", "src/z.py", "src/w.py")
+        git_in(self.ws, "mv", "src/z.py", "src/w.py")  # z 从未提交，改动只剩 w（新路径）与 a（原路径）
         rep = pkg.check_pkg(self.ws, "pkg-t2")
         changes = next(c for c in rep["checks"] if c["name"] == "changes")
         self.assertEqual(changes["status"], "fail")
         self.assertIn("src/w.py", changes["detail"], "基准之后的提交也算改动")
+        self.assertIn("src/a.py", changes["detail"])
+
+    def test_check_exemptions_are_tight(self):
+        """中期评审裁定：只豁免当前包目录、候选池与运行态；记忆卡与别的包都要在白名单内。"""
+        self.create()
+        self.fill_receipt()
+        self.write(".lwk/memory/PIT-099.md", "---\nid: PIT-099\nkind: pitfall\ntitle: x\n---\n\n干活时写了张卡\n")
+        self.write(".lwk/records/other-pkg/meta.json", "{}")
+        rep = pkg.check_pkg(self.ws, PKG)
+        detail = next(c for c in rep["checks"] if c["name"] == "changes")["detail"]
+        self.assertIn(".lwk/memory/PIT-099.md", detail, "记忆卡不再默认豁免")
+        self.assertIn(".lwk/records/other-pkg/meta.json", detail, "别的包目录不再默认豁免")
+        self.assertNotIn(".lwk/records/pkg-t1", detail, "当前包自己的目录仍豁免")
+
+        git_in(self.ws, "add", "-A")
+        git_in(self.ws, "commit", "-q", "-m", "存档后再验白名单放行")
+        self.create("pkg-m", tier="S", role="builder", goal="x", allow=["doc/**", ".lwk/memory/**"])
+        self.fill_receipt("pkg-m")
+        self.write(".lwk/memory/PIT-098.md", "---\nid: PIT-098\nkind: pitfall\ntitle: y\n---\n\n按白名单写卡\n")
+        rep = pkg.check_pkg(self.ws, "pkg-m")
+        self.assertTrue(rep["ok"], [c["detail"] for c in rep["checks"] if c["status"] != "ok"])
 
     # ───────────────────────── pkg check ②③④ 回执、记忆、盲审 ─────────────────────────
 
@@ -303,6 +324,8 @@ class PkgTests(unittest.TestCase):
             pkg.accept_pkg(self.ws, PKG)  # 只有自检通过才能收件
         self.fill_receipt()
         self.assertTrue(pkg.check_pkg(self.ws, PKG)["ok"])
+        git_in(self.ws, "add", "-A")
+        git_in(self.ws, "commit", "-q", "-m", "pkg-t1 收件存档")
         pkg.activate(self.ws, PKG)
         out = pkg.accept_pkg(self.ws, PKG)
         self.assertTrue(out["activeCleared"], "收件时清除激活状态")
@@ -332,6 +355,8 @@ class PkgTests(unittest.TestCase):
         self.create()
         self.fill_receipt(candidates=("候选一：Windows 上杀毒占用新文件", "候选二：回执的验证段要写 NOT_RUN"))
         self.assertTrue(pkg.check_pkg(self.ws, PKG)["ok"])
+        git_in(self.ws, "add", "-A")
+        git_in(self.ws, "commit", "-q", "-m", "pkg-t1 收件存档")  # 包文件入库后不再算后续包的改动
 
     def test_inbox_adopt_and_dismiss(self):
         self.seed_inbox()

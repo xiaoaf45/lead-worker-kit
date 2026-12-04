@@ -44,8 +44,9 @@ PKG_ID_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,31}")
 RECORDS_DIR = ".lwk/records"
 INBOX_FILE = ".lwk/inbox.jsonl"
 ACTIVE_FILE = ".lwk/cache/active_pkg"
-# 协议文件不参与越界判定：记忆、包目录与候选池本来就该在干活时写。
-EXEMPT_PREFIXES = (f"{RECORDS_DIR}/", ".lwk/memory/", ".lwk/inbox.jsonl")
+# 协议文件里只豁免候选池与运行态；记忆卡与包目录之外的改动都要在白名单内
+# （中期评审裁定：需要改记忆卡的包显式给 --allow ".lwk/memory/**"）。
+INBOX_EXEMPT = ".lwk/inbox.jsonl"
 RECEIPT_SECTIONS = (
     "## 一、交付物落点与验收判据",
     "## 二、实际验证（命令与结果；没跑的写 NOT_RUN 与原因）",
@@ -266,7 +267,10 @@ def activate(ws: Path, pkg_id: Optional[str], clear: bool = False) -> str:
 
 
 def _collect_changes(ws: Path, base: str) -> List[str]:
-    """包基准以来全部改动：工作树状态（含未跟踪）∪ 与基准提交的 diff（含已提交的改动）。POSIX 相对路径。"""
+    """包基准以来全部改动：工作树状态（含未跟踪）∪ 与基准提交的 diff（含已提交的改动）。POSIX 相对路径。
+
+    改名（R／C）条目的新路径与原路径都算改动：只看新路径会漏掉“把白名单外的文件改名挪进白名单”的逃逸。
+    """
     out: List[str] = []
 
     def run(*args: str) -> str:
@@ -283,7 +287,8 @@ def _collect_changes(ws: Path, base: str) -> List[str]:
             i += 1
             continue
         out.append(norm_posix(token[3:]))
-        if token[0] in "RC" and i + 1 < len(tokens):  # 改名条目后面跟原路径
+        if token[0] in "RC" and i + 1 < len(tokens):  # 改名条目后面跟原路径，一并算改动
+            out.append(norm_posix(tokens[i + 1]))
             i += 1
         i += 1
     if base:
@@ -296,12 +301,12 @@ def _collect_changes(ws: Path, base: str) -> List[str]:
 
 
 def _check_changes(ws: Path, meta: Dict[str, Any]) -> Tuple[str, str]:
-    pkg_prefix = f"{RECORDS_DIR}/{meta['id']}/"
+    pkg_prefix = f"{RECORDS_DIR}/{meta['id']}/"  # 只豁免当前包自己的目录；别的包不豁免
     globs = [str(g) for g in meta.get("allowedWriteGlobs") or []]
     bad: List[str] = []
     for raw in _collect_changes(ws, str(meta.get("baseCommit") or "")):
-        if any(raw.startswith(p) for p in EXEMPT_PREFIXES) or runtime_violation(raw):
-            continue  # 协议文件与运行态不在越界判定之内
+        if raw == INBOX_EXEMPT or raw.startswith(pkg_prefix) or runtime_violation(raw):
+            continue  # 候选池、包自身目录与运行态不在越界判定之内
         if any(glob_match(raw, g) for g in globs):
             continue
         bad.append(raw)

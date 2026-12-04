@@ -69,7 +69,6 @@ KIT_OWNED: Tuple[str, ...] = (
     ".lwk/memory/**",
     ".agents/skills/lwk-dispatch/**",
     ".agents/hooks.json",
-    ".claude/hooks.lwk.json",
 )
 
 

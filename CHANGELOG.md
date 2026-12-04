@@ -50,6 +50,7 @@
 - `memory recall` 新增 `--role`：只召回写给该角色的卡（卡片 front matter 的 `roles`），没写 `roles` 或含 `*` 的卡对所有角色适用。通用坑卡已有的 `roles` 字段由此生效。
 - `load_usage` 按（编号、日期）去重计算命中天数。此前按行累加，并发追加或 git 合并出的同日重复行会把只用过一天的坑卡凑成“可转硬检查”。命中记录里出现合法 JSON 但不是对象的行（如 `123`）时，带关键词的召回此前直接崩溃，现在跳过。
 - 受管文件里的命令按安装方式渲染：配置 `installMode` 为 `global` 时是 `lwk`，子模块方式（含没写这一项的旧配置）仍是 `python -X utf8 <套件目录>/bin/lwk.py`。AGENTS.md 托管段补一句 macOS／Linux 上命令里的 `python` 写作 `python3`。
+- 中期评审修补：Claude Code 不再生成宿主不读的 `.claude/hooks.lwk.json` 留底（`.claude/` 目录保持干净，条目合并与语义比对不变）；Antigravity 的 hook 命令按其工作目录（hooks.json 所在的 `.agents/`）写成 `../<套件目录>/bin/lwk.py` 相对路径，子模块模式此前会找不到文件；派单指引修正 `share`／`branch`／`inherit` 的工作区语义并补上 `define_subagent(EnableWriteTools=False)` 与 `run_workflow`；`pkg check` 只豁免当前包自己的目录、候选池与运行态（记忆卡与别的包目录须显式进白名单）；改名的原路径一并算改动，堵住“把白名单外文件改名挪进白名单”的逃逸。
 
 ### 移除（v2 分支；v1 实现保留在 `main`）
 
