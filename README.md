@@ -81,6 +81,10 @@ lwk init --mode global --profile minimal --target <已有项目目录>
 # minimal 零目录、不强制 MAP.md；要完整伞仓库骨架用 --profile workspace（generic 是它的别名）
 ```
 
+**Antigravity 插件（技能与四角色，不含 Hook）：**
+
+`integrations/antigravity-plugin/` 打包了 `lwk-dispatch` 技能与 lead／builder／challenger／integrator 四个角色（与套件模板逐字同步，单测锁定）。按其 README 两步安装；Hook 不进插件——按项目级原则（DEC-007）由 `lwk sync` 写到各工作区的 `.agents/hooks.json`。
+
 Windows 上注意三点：命令名是 `python -X utf8`，没有 `python3`；进程替换 `<(...)` 对原生 Windows Python 不可用；PowerShell 5.1 与 cmd 不要在两条原生命令之间用管道传脚本（`irm | python`、`curl.exe | python` 都会把中文换成问号或直接语法错），脚本检测到这种损坏会在动盘之前报错（看到 `SyntaxError` 也是同一个原因）。Git Bash 里可以用 `curl … | python -X utf8 - <目标目录>`。
 
 ## 日常命令

@@ -1,0 +1,11 @@
+{
+  "name": "lwk",
+  "displayName": "Lead-Worker Kit (LWK)",
+  "version": "2.0.0a0",
+  "description": "Lead-Worker Kit 的 Antigravity 插件：派单与执行规程技能（lwk-dispatch）与四个核心角色（lead／builder／challenger／integrator）。只含技能与角色，不含 Hook——Hook 由 lwk sync 写到各工作区的项目级配置（.agents/hooks.json），不随插件进入用户级。",
+  "suggestedPrompts": [
+    "用 LWK 派一个 Tier M 的包：先召回当前阶段的记忆，再给出 lwk pkg create 的完整参数建议",
+    "读取 .lwk/records/ 下活跃包的回执草稿，指出哪些小节还不满足 lwk pkg check 的要求",
+    "对本轮改动做一次 challenger 角色的只读复核，按 LWK 规程输出分级问题单"
+  ]
+}
