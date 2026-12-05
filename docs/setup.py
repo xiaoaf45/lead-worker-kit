@@ -367,8 +367,8 @@ def main() -> int:
             else:
                 # global 模式不挂子模块：要求 lwk 命令已在 PATH（或子模块式套件已在本目录，便于就地初始化）
                 if not shutil.which("lwk") and not (target / args.kit_name / "bin" / "lwk.py").is_file():
-                    error("global 模式要求先全局安装 lwk 命令：pipx install lead-worker-kit（或 pip install --user lead-worker-kit）；"
-                          "或改用缺省的 submodule 模式")
+                    error("global 模式要求 lwk 命令已在 PATH：从套件目录安装（pipx install <套件目录>；"
+                          "套件发布到 PyPI 后改为 pipx install lead-worker-kit），或改用缺省的 submodule 模式")
                     return 1
                 info("global 模式：不挂套件子模块，统一用全局 lwk 命令")
             harness_list = [h for chunk in (args.harness or []) for h in chunk.split(",") if h.strip()] or None
@@ -405,8 +405,10 @@ def main() -> int:
     print()
     step("完成。下一步：")
     info(f"  1. cd {target}")
+    # 提示里的自检命令跟着安装方式走：全局安装用 lwk，子模块方式用套件检出里的入口
+    doctor_cmd = "lwk doctor" if args.mode == "global" else f"python -X utf8 {args.kit_name}/bin/lwk.py doctor"
     if clone_mode:
-        info("  2. 开始工作；提交前运行 python -X utf8 lwk_v2/bin/lwk.py doctor")
+        info(f"  2. 开始工作；提交前运行 python -X utf8 {kit_name}/bin/lwk.py doctor")
     elif uncommitted:
         if args.mode == "global":
             paths = " ".join(sorted(set(changed)))
@@ -415,9 +417,13 @@ def main() -> int:
         info("  2. LWK 生成的文件尚未提交（项目里若有其他未提交改动，不会被带上）：")
         info(f"     git add {paths}")
         info("     git commit -m \"chore: 接入 LWK 套件\"")
+        info(f"  3. 提交之后运行 {doctor_cmd}")
     else:
-        info("  2. 在 MAP.md 写明工作区的用途与当前在途事项")
-        info("  3. 提交前运行 python -X utf8 lwk_v2/bin/lwk.py doctor")
+        n = 2
+        if args.profile != "minimal":  # minimal 骨架不强制 MAP.md
+            info(f"  {n}. 在 MAP.md 写明工作区的用途与当前在途事项")
+            n += 1
+        info(f"  {n}. 提交前运行 {doctor_cmd}")
     return 0
 
 

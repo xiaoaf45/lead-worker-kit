@@ -176,6 +176,31 @@ class SetupTests(unittest.TestCase):
         self.assertIn("全局模式", doctor.stdout)
         self.assertIn("[OK  ] map：骨架不强制 MAP.md", doctor.stdout)
 
+    def test_next_steps_follow_mode_and_profile(self):
+        """结尾的“下一步”跟着安装方式与骨架走：全局安装提示 lwk doctor，minimal 骨架不提示去写 MAP.md。"""
+        ascii_kit = self.base / "kit-global"  # .cmd 里要写死入口路径，套件目录用 ASCII 名
+        make_kit_repo(ascii_kit)
+        bin_dir = self.fake_lwk_on_path(ascii_kit / "bin" / "lwk.py")
+        env = {**self.env, "PATH": f"{bin_dir}{os.pathsep}{self.env.get('PATH', os.defpath)}"}
+        res = subprocess.run(
+            [sys.executable, "-X", "utf8", str(SETUP), str(self.base / "global-minimal"), "--mode", "global", "--profile", "minimal"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+        self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+        hints = res.stdout.split("下一步：")[-1]
+        self.assertIn("提交前运行 lwk doctor", hints)
+        self.assertNotIn("lwk_v2/bin/lwk.py", hints, "global 模式没有套件子模块")
+        self.assertNotIn("MAP.md 写明", hints, "minimal 骨架不强制 MAP.md")
+
+        res = self.assert_ok(self.setup(self.base / "sub-workspace", "--kit-url", str(self.kit)))
+        hints = res.stdout.split("下一步：")[-1]
+        self.assertIn("在 MAP.md 写明", hints)
+        self.assertIn("提交前运行 python -X utf8 lwk_v2/bin/lwk.py doctor", hints)
+
     def test_existing_project_is_not_committed(self):
         target = self.base / "已有项目"
         (target / "src").mkdir(parents=True)
