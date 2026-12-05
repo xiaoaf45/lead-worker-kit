@@ -237,6 +237,17 @@ class PkgTests(unittest.TestCase):
         git_in(self.ws, "commit", "-q", "-am", "删除后提交")
         self.assertIn("src/a.py", changes()["detail"], "提交之后仍是基准以来的改动")
 
+    def test_check_catches_committed_rename(self):
+        """基准之后提交的改名：原路径也要算改动。git diff 默认开着改名检测、只列新路径，
+        不关掉它，“白名单外改名挪进白名单再提交”就查不出来。"""
+        self.create()
+        git_in(self.ws, "mv", "src/a.py", "doc/a.py")
+        git_in(self.ws, "commit", "-q", "-m", "改名后提交")
+        rep = pkg.check_pkg(self.ws, PKG)
+        changes = next(c for c in rep["checks"] if c["name"] == "changes")
+        self.assertEqual(changes["status"], "fail")
+        self.assertIn("src/a.py", changes["detail"])
+
     def test_check_looks_inside_submodules(self):
         """子模块条目按子模块内部的文件判定：白名单 lwk_v2/lwk/** 管的是里面的文件，不是那一行指针。"""
         inner = Path(self._tmp.name) / "inner"

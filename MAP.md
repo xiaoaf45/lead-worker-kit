@@ -28,5 +28,5 @@
 | [docs/legacy-packs/](docs/legacy-packs/) | v1 的 20 个细分角色存档（仅作灵感参考，非活跃契约） |
 | [workflows/](workflows/) | 内环批处理工作流模板（`.js` 与 `.py` 双运行时）：高扇出采集与全分母核查，`agent()` 支持 `model`／`typeName` 调档位 |
 | [integrations/antigravity-plugin/](integrations/antigravity-plugin/) | Antigravity 插件：lwk-dispatch 技能与四角色（与套件模板逐字同步，单测锁定）；不含 hooks.json（Hook 只走项目级，DEC-007） |
-| [tests/test_install.py](tests/test_install.py) · [tests/test_setup.py](tests/test_setup.py) · [tests/test_memory.py](tests/test_memory.py) · [tests/test_adapters.py](tests/test_adapters.py) · [tests/test_hooks.py](tests/test_hooks.py) · [tests/test_pkg.py](tests/test_pkg.py) · [tests/test_plugin.py](tests/test_plugin.py) | init / sync / doctor 行为测试（38 项）；一键接入脚本行为测试（14 项）；项目记忆行为测试（44 项）；适配器契约与协议测试（24 项）；Hook 内核测试（33 项）；派单引擎测试（18 项）；插件结构与同步测试（4 项） |
+| [tests/test_install.py](tests/test_install.py) · [tests/test_setup.py](tests/test_setup.py) · [tests/test_memory.py](tests/test_memory.py) · [tests/test_adapters.py](tests/test_adapters.py) · [tests/test_hooks.py](tests/test_hooks.py) · [tests/test_pkg.py](tests/test_pkg.py) · [tests/test_plugin.py](tests/test_plugin.py) | init / sync / doctor 行为测试（38 项）；一键接入脚本行为测试（14 项）；项目记忆行为测试（44 项）；适配器契约与协议测试（24 项）；Hook 内核测试（33 项）；派单引擎测试（19 项）；插件结构与同步测试（4 项） |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更记录 |

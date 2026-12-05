@@ -297,11 +297,13 @@ def _status_paths(porcelain_z: str) -> List[str]:
 def _collect_changes(ws: Path, base: str) -> List[str]:
     """包基准以来全部改动：工作树状态（含未跟踪）∪ 与基准提交的 diff（含已提交的改动）。POSIX 相对路径。
 
-    新增、修改、删除、改名都算。子模块在状态里只是一行指针（路径即子模块目录），由 _check_changes 另行展开。
+    新增、修改、删除、改名都算。与基准的 diff 关掉改名检测：开着时已提交的改名只列新路径，
+    把白名单外的文件改名挪进白名单再提交就查不出来。子模块在状态里只是一行指针（路径即子模块目录），
+    由 _check_changes 另行展开。
     """
     out = _status_paths(_git(ws, "status", "--porcelain", "--untracked-files=all", "-z")[1])
     if base:
-        out += [norm_posix(p) for p in _git(ws, "diff", "--name-only", "-z", base)[1].split("\0") if p]
+        out += [norm_posix(p) for p in _git(ws, "diff", "--name-only", "--no-renames", "-z", base)[1].split("\0") if p]
     seen: List[str] = []
     for p in out:
         if p and p not in seen:
@@ -329,7 +331,7 @@ def _submodule_changes(ws: Path, sub: str, pointer: str) -> Optional[List[str]]:
     root = ws / sub
     if not (root / ".git").exists():
         return None
-    code, diff = _git(root, "diff", "--name-only", "-z", pointer) if pointer else (0, "")
+    code, diff = _git(root, "diff", "--name-only", "--no-renames", "-z", pointer) if pointer else (0, "")
     if code != 0:
         return None
     inner = _status_paths(_git(root, "status", "--porcelain", "--untracked-files=all", "-z")[1])
