@@ -212,14 +212,20 @@ def ensure_submodule(target: Path, url: str, ref: str, name: str) -> None:
 # ─── 步骤 3：交给套件初始化与自检 ────────────────────────
 
 
+LAST_ENTRY = ""  # lwk() 最近一次实际用的命令前缀；结尾的“下一步”提示跟着它走
+
+
 def lwk(target: Path, kit_name: str, *args: str, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
-    """调用 lwk：优先用全局安装的 lwk 命令（global 模式下工作区里没有套件），否则用子模块里的入口。"""
+    """调用 lwk：目录里有套件入口就用它（子模块方式，或 global 模式下就地初始化），否则用 PATH 上全局安装的 lwk。"""
+    global LAST_ENTRY
     python = sys.executable or "python3"
     cli = target / kit_name / "bin" / "lwk.py"
     if cli.is_file():
+        LAST_ENTRY = f"python -X utf8 {kit_name}/bin/lwk.py"
         return run([python, "-X", "utf8", str(cli), *args], cwd=target, check=check, capture=capture)
     global_lwk = shutil.which("lwk")
     if global_lwk:
+        LAST_ENTRY = "lwk"
         return run([global_lwk, *args], cwd=target, check=check, capture=capture)
     error(f"找不到套件入口 {cli}，也没有全局安装的 lwk 命令。")
     sys.exit(1)
@@ -405,10 +411,12 @@ def main() -> int:
     print()
     step("完成。下一步：")
     info(f"  1. cd {target}")
-    # 提示里的自检命令跟着安装方式走：全局安装用 lwk，子模块方式用套件检出里的入口
-    doctor_cmd = "lwk doctor" if args.mode == "global" else f"python -X utf8 {args.kit_name}/bin/lwk.py doctor"
+    # 提示里的自检命令跟着实际用过的入口走：目录里有套件入口就是它，否则是全局安装的 lwk
+    doctor_cmd = f"{LAST_ENTRY} doctor" if LAST_ENTRY else (
+        "lwk doctor" if args.mode == "global" else f"python -X utf8 {args.kit_name}/bin/lwk.py doctor"
+    )
     if clone_mode:
-        info(f"  2. 开始工作；提交前运行 python -X utf8 {kit_name}/bin/lwk.py doctor")
+        info(f"  2. 开始工作；提交前运行 {doctor_cmd}")
     elif uncommitted:
         if args.mode == "global":
             paths = " ".join(sorted(set(changed)))

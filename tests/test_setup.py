@@ -201,6 +201,14 @@ class SetupTests(unittest.TestCase):
         self.assertIn("在 MAP.md 写明", hints)
         self.assertIn("提交前运行 python -X utf8 lwk_v2/bin/lwk.py doctor", hints)
 
+        # global 模式但目录里已有套件入口（就地初始化）：实际用的是入口脚本，提示也该是它
+        with_kit = self.base / "global-with-kit"
+        make_kit_repo(with_kit / "lwk_v2")
+        res = self.assert_ok(self.setup(with_kit, "--mode", "global", "--profile", "minimal"))
+        hints = res.stdout.split("下一步：")[-1]
+        self.assertIn("提交之后运行 python -X utf8 lwk_v2/bin/lwk.py doctor", hints)
+        self.assertNotIn("提交之后运行 lwk doctor", hints)
+
     def test_existing_project_is_not_committed(self):
         target = self.base / "已有项目"
         (target / "src").mkdir(parents=True)
@@ -313,6 +321,7 @@ class SetupTests(unittest.TestCase):
         self.assertTrue((dst / ".claude" / "skills" / "lwk-dispatch" / "SKILL.md").is_file(), "sync 应恢复技能链接")
         self.assertEqual(git(dst, "status", "--porcelain").stdout, "")
         self.assertIn("伞仓库已克隆", res.stdout)
+        self.assertIn("提交前运行 python -X utf8 lwk_v2/bin/lwk.py doctor", res.stdout.split("下一步：")[-1], "克隆模式跟着实际用过的套件入口")
 
     def test_clone_mode_requires_empty_target(self):
         target = self.base / "非空"
