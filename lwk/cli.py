@@ -641,3 +641,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     return 0
+
+
+if __name__ == "__main__":  # python -m lwk.cli
+    sys.exit(main())

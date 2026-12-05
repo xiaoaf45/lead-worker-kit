@@ -87,6 +87,39 @@ class NoLwkWorkspaceTests(HookTestBase):
         out, code = hooks.run_hook("claude-code", "PreToolUse", json.dumps({"cwd": str(plain), "tool_name": "Write", "tool_input": {"file_path": str(plain / "x.md")}}))
         self.assertEqual((out, code), ("", 0))
 
+    def test_no_hint_only_looks_at_cwd(self):
+        """宿主没给目录提示时只按当前目录找，不回落到套件所在的工作区。
+
+        直接运行套件脚本时，命令的默认定位是“套件所在的工作区优先”；hook 不适用这一条：
+        那边有活跃写包时，无关目录里的写入会被误拦。
+        """
+        import lwk
+
+        self.make_pkg()  # 把套件“检出”在 self.ws 里，这边再放一个活跃写包
+        outside = Path(self._tmp.name) / "无关目录"
+        outside.mkdir()
+        script = [str(self.ws / "lwk_v2" / "bin" / "lwk.py"), "hook", "claude-code", "PreToolUse"]
+
+        def write(path: str) -> str:
+            return json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": path}})
+
+        cwd = os.getcwd()
+        try:
+            with (
+                patch.object(lwk, "KIT_ROOT", self.ws / "lwk_v2"),
+                patch.object(sys, "argv", script),
+                patch.dict(os.environ, {"LWK_ACTIVE_PKG": PKG}),
+            ):
+                os.chdir(outside)
+                self.assertIsNone(hooks.resolve_hook_workspace(None))
+                self.assertEqual(hooks.run_hook("claude-code", "PreToolUse", write("x.md")), ("", 0), "无关目录里的写入静默放行")
+                os.chdir(self.ws)
+                self.assertEqual(hooks.resolve_hook_workspace(None), self.ws.resolve(), "当前目录在工作区里就按它定位")
+                out, _ = hooks.run_hook("claude-code", "PreToolUse", write("src/b.txt"))
+                self.assertIn("deny", out, "工作区里的越界写入照拦")
+        finally:
+            os.chdir(cwd)
+
     def test_hint_walks_up_to_the_workspace(self):
         deep = self.ws / "doc" / "deep"
         deep.mkdir()

@@ -435,6 +435,39 @@ class WorkspaceTests(unittest.TestCase):
         finally:
             os.chdir(cwd)
 
+    def test_kit_via_link_resolves_to_the_holding_workspace(self):
+        """套件目录经由链接（符号链接或目录联接）挂进工作区时，定位到持有链接的那个工作区，而不是套件真正所在的那个。"""
+        import lwk
+
+        real_ws = self.base / "套件真正所在的工作区"
+        init_workspace(real_ws, kit_url=str(self.kit))
+        kit_real = real_ws / "lwk_v2"
+        holder = self.base / "持有链接的工作区"
+        (holder / ".lwk").mkdir(parents=True)
+        (holder / ".lwk" / "config.json").write_text(
+            json.dumps({"schemaVersion": 2, "workspace": "链接", "profile": "generic"}), encoding="utf-8"
+        )
+        link = holder / "lwk_v2"
+        try:
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(kit_real)], check=True, capture_output=True)
+            else:
+                os.symlink(kit_real, link, target_is_directory=True)
+        except (OSError, subprocess.CalledProcessError) as e:
+            self.skipTest(f"本机建不了链接：{e}")
+        try:
+            # 按链接路径调用套件脚本：KIT_ROOT 是解析链接后的真实位置，目标却是持有链接的工作区
+            with (
+                patch.object(lwk, "KIT_ROOT", kit_real),
+                patch.object(sys, "argv", [str(link / "bin" / "lwk.py"), "doctor"]),
+            ):
+                self.assertEqual(lwk.resolve_workspace_root(), holder.resolve())
+        finally:
+            if os.name == "nt":
+                os.rmdir(link)  # 目录联接：只摘掉链接本身，不动目标
+            else:
+                os.unlink(link)
+
     def test_global_minimal_into_existing_project(self):
         """global + minimal 接入已有项目：零目录侵入、不建 MAP、不挂子模块，doctor 全绿。"""
         old = self._existing_project_with_crlf_file("全局接入")

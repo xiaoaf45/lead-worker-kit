@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -75,6 +76,21 @@ def _invoked_as_kit_script() -> bool:
     return script == (KIT_ROOT / "bin" / "lwk.py").resolve()
 
 
+def _kit_holder_workspace() -> Optional[Path]:
+    """套件脚本经由链接（符号链接或目录联接）挂进某个工作区时，持有链接的那个工作区。
+
+    按调用时写的路径往上两级找 `.lwk/config.json`，中间不解析链接：一解析就落到链接目标
+    真正所在的目录，而不是使用它的那个工作区。找不到返回 None。
+    """
+    try:
+        script = Path(sys.argv[0])
+    except (TypeError, ValueError, IndexError):
+        return None
+    kit_dir = Path(os.path.normpath(script.absolute())).parent.parent
+    holder = kit_dir.parent
+    return holder if (holder / ".lwk" / "config.json").is_file() else None
+
+
 def resolve_workspace_root(explicit: Optional[str] = None) -> Path:
     """定位工作区根目录（含 .lwk/config.json 的目录）。
 
@@ -82,7 +98,7 @@ def resolve_workspace_root(explicit: Optional[str] = None) -> Path:
 
     - 直接运行套件检出里的 bin/lwk.py：套件所在的工作区优先于当前目录。套件副本与它的工作区的
       配置、版本绑定在一起，而命令常以绝对路径被调用，调用时的当前目录可能在完全无关的另一个
-      工作区里。
+      工作区里。套件目录是经由链接挂进来的，算持有链接的那个工作区。
     - 安装出来的 lwk 命令：当前目录向上找到的工作区优先，找不到再退回套件所在的工作区。敲的是
       全局命令，人在哪个工作区里，指向的就该是那个工作区。pip install -e 的可编辑安装下套件代码
       仍在某个工作区的检出里，不按这个顺序，在别的 LWK 工作区里不带 --workspace 的命令会改到
@@ -101,5 +117,8 @@ def resolve_workspace_root(explicit: Optional[str] = None) -> Path:
         own = own.resolve()
 
     if _invoked_as_kit_script():
+        holder = _kit_holder_workspace()
+        if holder is not None:
+            return holder
         return own if own_is_ws else (from_cwd or cwd)
     return from_cwd or (own if own_is_ws else cwd)

@@ -14,7 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import norm_posix, resolve_workspace_root
+from . import norm_posix
 from .adapters import CanonicalHookDecision, CanonicalHookEvent, get_adapter, json_text
 from .install import load_config
 from .memory import load_cards, validate
@@ -32,20 +32,19 @@ STOP_HINT = "已经因为停止检查在续跑"
 def resolve_hook_workspace(explicit: Optional[str], hint: Optional[str] = None) -> Optional[Path]:
     """hook 事件发生在哪个工作区。
 
-    显式指定优先；其次从宿主给的目录提示（cwd 或 workspacePaths[0]）向上找 `.lwk/config.json`——
-    找不到就返回 None：那个目录不是 LWK 工作区，事件与套件无关。没有提示时按命令入口的默认规则定位
-    （见 resolve_workspace_root：直接运行 bin/lwk.py 时套件所在的工作区优先）。给了提示就不回落到
-    套件自己的工作区：提示指明的是操作发生的地方。
+    显式指定优先；其次从宿主给的目录提示（cwd 或 workspacePaths[0]）向上找 `.lwk/config.json`；
+    没有提示就按当前目录向上找。找不到返回 None：事件与 LWK 工作区无关，静默放行。
+
+    不回落到套件所在的工作区：事件发生在哪个目录是事实，套件自己的工作区里有没有活跃包与它无关。
+    回落的话，那边有活跃写包时，无关目录里的写入会被误拦。
     """
     if explicit:
         return Path(explicit).resolve()
-    if hint:
-        start = Path(hint).resolve()
-        for candidate in (start, *start.parents):
-            if (candidate / ".lwk" / "config.json").is_file():
-                return candidate
-        return None
-    return resolve_workspace_root()
+    start = Path(hint or Path.cwd()).resolve()
+    for candidate in (start, *start.parents):
+        if (candidate / ".lwk" / "config.json").is_file():
+            return candidate
+    return None
 
 
 def active_pkg_id(ws: Path) -> str:
