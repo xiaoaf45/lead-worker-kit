@@ -209,6 +209,12 @@ def create_pkg(
         raise PkgError("写入范围不能为空：至少给一个 allowedWriteGlobs")
     if review_mode and review_mode not in REVIEW_MODES:
         raise PkgError(f"评审方式 {review_mode!r} 不合规，可用：{'、'.join(REVIEW_MODES)}")
+    if role.strip() == "challenger" and not (executor.strip() and review_mode):
+        # 创建时就拦：等到 pkg check 才发现，事后没有命令能补，只能手改 meta.json
+        raise PkgError(
+            "复核包（challenger）创建时就要声明盲审：--executor 写实际执行者，"
+            f"--review-mode 写 {' 或 '.join(REVIEW_MODES)}"
+        )
     dir_ = pkg_dir(ws, pkg_id)
     frozen = freeze_inputs(ws, inputs)  # 输入的越界与缺失先于“包已存在”报出，哪一个问题都值得先看见
     if dir_.exists():
@@ -294,21 +300,31 @@ def _status_paths(porcelain_z: str) -> List[str]:
     return out
 
 
-def _collect_changes(ws: Path, base: str) -> List[str]:
+def _collect_changes(ws: Path, base: str) -> Tuple[List[str], str]:
     """包基准以来全部改动：工作树状态（含未跟踪）∪ 与基准提交的 diff（含已提交的改动）。POSIX 相对路径。
 
-    新增、修改、删除、改名都算。与基准的 diff 关掉改名检测：开着时已提交的改名只列新路径，
-    把白名单外的文件改名挪进白名单再提交就查不出来。子模块在状态里只是一行指针（路径即子模块目录），
-    由 _check_changes 另行展开。
+    返回（路径, 读不到时的原因）。新增、修改、删除、改名都算。与基准的 diff 关掉改名检测：开着时
+    已提交的改名只列新路径，把白名单外的文件改名挪进白名单再提交就查不出来。子模块在状态里只是
+    一行指针（路径即子模块目录），由 _check_changes 另行展开。
+
+    git 跑不起来、这里不是仓库、基准提交解析不了时原因不为空：读不到改动不能当成“没有越界”。
+    --ignore-submodules=none：不让 submodule.<名>.ignore、diff.ignoreSubmodules 这些配置把子模块藏起来。
     """
-    out = _status_paths(_git(ws, "status", "--porcelain", "--untracked-files=all", "-z")[1])
+    out: List[str] = []
+    code, status = _git(ws, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none", "-z")
+    if code != 0:
+        return [], "读不到工作区的 git 状态（这里不是 git 仓库？）"
+    out += _status_paths(status)
     if base:
-        out += [norm_posix(p) for p in _git(ws, "diff", "--name-only", "--no-renames", "-z", base)[1].split("\0") if p]
+        code, diff = _git(ws, "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", base)
+        if code != 0:
+            return [], f"基准提交 {base[:8]} 解析不了"
+        out += [norm_posix(p) for p in diff.split("\0") if p]
     seen: List[str] = []
     for p in out:
         if p and p not in seen:
             seen.append(p)
-    return seen
+    return seen, ""
 
 
 def _gitlinks_at(ws: Path, base: str) -> Dict[str, str]:
@@ -331,10 +347,15 @@ def _submodule_changes(ws: Path, sub: str, pointer: str) -> Optional[List[str]]:
     root = ws / sub
     if not (root / ".git").exists():
         return None
-    code, diff = _git(root, "diff", "--name-only", "--no-renames", "-z", pointer) if pointer else (0, "")
+    code, diff = (
+        _git(root, "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", pointer) if pointer else (0, "")
+    )
     if code != 0:
         return None
-    inner = _status_paths(_git(root, "status", "--porcelain", "--untracked-files=all", "-z")[1])
+    code, status = _git(root, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none", "-z")
+    if code != 0:
+        return None
+    inner = _status_paths(status)
     inner += [p for p in diff.split("\0") if p]
     return [norm_posix(f"{sub}/{p}") for p in inner if p and not runtime_violation(p)]
 
@@ -348,8 +369,11 @@ def _check_changes(ws: Path, meta: Dict[str, Any]) -> Tuple[str, str]:
     def allowed(path: str) -> bool:
         return any(glob_match(path, g) for g in globs)
 
+    paths, error = _collect_changes(ws, base)
+    if error:
+        return "fail", f"无法核对改动：{error}。确认这里是 git 工作区、基准提交还在，再运行 lwk pkg check"
     bad: List[str] = []
-    for raw in _collect_changes(ws, base):
+    for raw in paths:
         if raw == INBOX_EXEMPT or raw.startswith(pkg_prefix) or runtime_violation(raw):
             continue  # 候选池、包自身目录与运行态不在越界判定之内
         if allowed(raw):

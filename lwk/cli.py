@@ -15,7 +15,7 @@ from .adapters import detect_harnesses, get_adapter, list_adapters
 from .install import doctor_workspace, init_workspace, load_config, sync_workspace, update_config
 from .hooks import run_hook
 from .memory import HARDEN_DAYS, KINDS, STALE_DAYS, STATUSES
-from .pkg import PKG_STATUSES, TIERS
+from .pkg import PKG_STATUSES, REVIEW_MODES, TIERS
 from .policy import DEFAULT_KIT_NAME, DEFAULT_KIT_REF, DEFAULT_PROFILE, KNOWN_PROFILES, harnesses as effective_harnesses, hooks_enabled
 from .render import workspace_context
 
@@ -81,12 +81,12 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--tier", required=True, choices=sorted(TIERS), help="体量：S 单点快修、M 模块级、L 跨模块")
     pc.add_argument("--role", required=True, help="执行角色，如 builder、challenger")
     pc.add_argument("--goal", required=True, help="目标与验收判据")
-    pc.add_argument("--allow", required=True, help="写入范围白名单，逗号分隔的 glob；子模块里的改动按子模块内部的文件路径判定")
+    pc.add_argument("--allow", required=True, help="写入范围白名单，逗号分隔的 glob；子模块里的改动按子模块内部的文件路径判定（包创建之后才加进来的子模块要直接写它的路径）")
     pc.add_argument("--inputs", default="", help="只读输入，逗号分隔；冻结为路径加 SHA256")
     pc.add_argument("--stage", default="", help="按阶段召回记忆")
     pc.add_argument("--query", nargs="*", default=[], help="按关键词召回记忆")
-    pc.add_argument("--executor", default="", help="声明的实际执行者（复核包必填）")
-    pc.add_argument("--review-mode", dest="review_mode", default="", choices=("", "cross_engine", "same_host_isolated"), help="复核包的盲审声明")
+    pc.add_argument("--executor", default="", help="声明的实际执行者（复核包创建时必填）")
+    pc.add_argument("--review-mode", dest="review_mode", default=None, choices=REVIEW_MODES, help="复核包的盲审声明（复核包创建时必填）")
     pgsub.add_parser("list", help="列出任务包", parents=[common]).add_argument("--status", choices=sorted(PKG_STATUSES))
     pshow = pgsub.add_parser("show", help="看一个包的元数据与派发卡", parents=[common])
     pshow.add_argument("pkg_id")
@@ -426,7 +426,7 @@ def _run_pkg(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
             stage=args.stage or None,
             query=tuple(args.query),
             executor=args.executor,
-            review_mode=args.review_mode,
+            review_mode=args.review_mode or "",
         )
         if as_json:
             _emit(meta, True)

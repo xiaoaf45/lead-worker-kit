@@ -131,7 +131,10 @@ class PkgTests(unittest.TestCase):
         self.assertIn("PIT-001", meta["injectedMemoryIds"])
         self.assertIn("PIT-002", meta["injectedMemoryIds"], "没写 roles 的卡对所有角色适用")
         self.assertNotIn("GPIT-006", meta["injectedMemoryIds"], "只给 lead 的通用卡不注入 builder 的包")
-        meta2 = self.create("pkg-t2", tier="S", role="challenger", goal="复核", allow=["doc/**"], stage="S2")
+        meta2 = self.create(
+            "pkg-t2", tier="S", role="challenger", goal="复核", allow=["doc/**"], stage="S2",
+            executor="另一家引擎", review_mode="cross_engine",
+        )
         self.assertIn("PIT-001", meta2["injectedMemoryIds"])
         self.assertNotIn("PIT-002", meta2["injectedMemoryIds"], "写了 roles 的卡只召回给对应角色")
 
@@ -237,6 +240,22 @@ class PkgTests(unittest.TestCase):
         git_in(self.ws, "commit", "-q", "-am", "删除后提交")
         self.assertIn("src/a.py", changes()["detail"], "提交之后仍是基准以来的改动")
 
+    def test_check_fails_closed_when_git_fails(self):
+        """读不到 git 状态不能当成“没有越界”：这里不是仓库，或基准提交解析不了，都判失败。"""
+        self.create()
+        meta = pkg.load_meta(self.ws, PKG)
+        meta["baseCommit"] = "0" * 40
+        pkg.save_meta(self.ws, PKG, meta, "模拟基准提交丢失")
+        changes = next(c for c in pkg.check_pkg(self.ws, PKG)["checks"] if c["name"] == "changes")
+        self.assertEqual(changes["status"], "fail")
+        self.assertIn("无法核对改动", changes["detail"])
+
+        plain = Path(self._tmp.name) / "不是仓库"
+        (plain / ".lwk").mkdir(parents=True)
+        status, detail = pkg._check_changes(plain, {"id": PKG, "allowedWriteGlobs": ["doc/**"], "baseCommit": ""})
+        self.assertEqual(status, "fail")
+        self.assertIn("不是 git 仓库", detail)
+
     def test_check_catches_committed_rename(self):
         """基准之后提交的改名：原路径也要算改动。git diff 默认开着改名检测、只列新路径，
         不关掉它，“白名单外改名挪进白名单再提交”就查不出来。"""
@@ -254,6 +273,7 @@ class PkgTests(unittest.TestCase):
         (inner / "lwk").mkdir(parents=True)
         (inner / "lwk" / "a.py").write_text("print(1)\n", encoding="utf-8")
         (inner / "README.md").write_text("# inner\n", encoding="utf-8")
+        (inner / "notes.md").write_text("# notes\n", encoding="utf-8")
         git_in(inner, "init", "-b", "main")
         git_in(inner, "add", "-A")
         git_in(inner, "commit", "-q", "-m", "init")
@@ -273,6 +293,18 @@ class PkgTests(unittest.TestCase):
         self.create("pkg-t2", tier="S", role="builder", goal="x", allow=["lwk_v2/lwk/**"])
         self.assertIn("lwk_v2/README.md", changes("pkg-t2")["detail"])
         self.assertNotIn("lwk_v2/lwk/a.py", changes("pkg-t2")["detail"])
+
+        # git 配置把子模块藏起来（submodule.<名>.ignore、diff.ignoreSubmodules）也不行
+        git_in(self.ws, "config", "submodule.lwk_v2.ignore", "all")
+        git_in(self.ws, "config", "diff.ignoreSubmodules", "all")
+        self.assertIn("lwk_v2/README.md", changes("pkg-t2")["detail"], "配置隐藏子模块时仍按内部文件判定")
+
+        # 子模块里已提交的改名：基准时就有的文件被挪进白名单，原路径照样拦
+        git_in(self.ws / "lwk_v2", "mv", "notes.md", "lwk/notes.md")
+        git_in(self.ws / "lwk_v2", "commit", "-q", "-m", "子模块里改名")
+        detail = changes("pkg-t2")["detail"]
+        self.assertIn("lwk_v2/notes.md", detail)
+        self.assertNotIn("lwk_v2/lwk/notes.md", detail)
 
     def test_check_exemptions_are_tight(self):
         """中期评审裁定：只豁免当前包目录、候选池与运行态；记忆卡与别的包都要在白名单内。"""
@@ -335,19 +367,27 @@ class PkgTests(unittest.TestCase):
         self.assertTrue(rep["ok"], [c["detail"] for c in rep["checks"] if c["status"] != "ok"])
 
     def test_check_review_declaration_for_challenger(self):
-        self.create("pkg-r", role="challenger", goal="独立复核", allow=["doc/**"])
-        rep = pkg.check_pkg(self.ws, "pkg-r")
-        review = next(c for c in rep["checks"] if c["name"] == "review")
+        """复核包的盲审声明在创建时就要给全：等到 pkg check 才拦，事后没有命令能补。"""
+        for kwargs in (dict(), dict(executor="另一家引擎"), dict(review_mode="cross_engine")):
+            with self.subTest(**kwargs):
+                with self.assertRaises(PkgError) as ctx:
+                    self.create("pkg-r", role="challenger", goal="独立复核", allow=["doc/**"], **kwargs)
+                self.assertIn("--review-mode", str(ctx.exception))
+        self.create(
+            "pkg-r", role="challenger", goal="独立复核", allow=["doc/**"], executor="另一家引擎", review_mode="cross_engine"
+        )
+        self.fill_receipt("pkg-r")
+        self.assertEqual(self.review_check()["status"], "ok", "声明齐全的复核包通过")
+
+        meta = pkg.load_meta(self.ws, "pkg-r")
+        meta["executor"] = ""  # 声明被手改掉：check 仍要把关
+        pkg.save_meta(self.ws, "pkg-r", meta, "模拟声明丢失")
+        review = self.review_check()
         self.assertEqual(review["status"], "fail")
         self.assertIn("实际执行者", review["detail"])
 
-        meta = pkg.load_meta(self.ws, "pkg-r")
-        meta["executor"] = "claude-code（另一家引擎）"
-        meta["reviewMode"] = "cross_engine"
-        pkg.save_meta(self.ws, "pkg-r", meta, "补盲审声明")
-        self.fill_receipt("pkg-r")
-        rep = pkg.check_pkg(self.ws, "pkg-r")
-        self.assertEqual(next(c for c in rep["checks"] if c["name"] == "review")["status"], "ok")
+    def review_check(self, pkg_id: str = "pkg-r") -> dict:
+        return next(c for c in pkg.check_pkg(self.ws, pkg_id)["checks"] if c["name"] == "review")
 
     # ───────────────────────── pkg check ⑤ 候选入池 ─────────────────────────
 
