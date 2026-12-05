@@ -4,10 +4,11 @@
 
 ## 安装（两步）
 
-1. 安装全局 CLI（Hook 与命令都需要它）：
+1. 安装全局 CLI（Hook 与命令都需要它）。套件还没有发布到 PyPI，发布之前从套件检出安装；发布之后把 `<套件目录>` 换成 `lead-worker-kit`：
 
    ```bash
-   pipx install lead-worker-kit     # 或 uv tool install lead-worker-kit
+   pipx install <套件目录>          # 或 uv tool install <套件目录>
+   pipx install lead-worker-kit     # 发布后的写法
    ```
 
 2. 把本目录复制或链接到 Antigravity 的插件目录：
@@ -27,7 +28,7 @@
 cd <你的工作区>
 lwk adapter enable antigravity     # 写 .lwk/config.json 的 harnesses
 lwk sync                           # 维护 .agents/hooks.json 里的 lwk 组（别的组不动）
-lwk adapter disable --help         # 停用见 lwk adapter --help；sync 会清理 LWK 条目
+lwk adapter disable antigravity    # 停用；之后运行 lwk sync，会清掉 LWK 的条目
 ```
 
 要生成 hook 配置，把 `.lwk/config.json` 的 `hooksEnabled` 设为 `true`（或 `lwk init --enable-hooks`）。

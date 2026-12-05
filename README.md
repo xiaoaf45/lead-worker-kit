@@ -11,10 +11,10 @@ LWK 是给“一个 Lead 带多个 worker 干活”的 git 工作区用的套件
 | 1 搭框架 | 建工作区、同步受管文件、自检；一键接入脚本；入库与忽略口径 | 已完成 |
 | 2 重做存储 | 记忆一卡一文件并带阶段与范围；派单记录按包归档，去掉单文件状态；补“被取代”“已放弃”状态；收件防重 | 已完成 |
 | 3 闭合记忆 | 派单时注入、收件时核销；收件带出候选；候选分桶与批量裁定 | 主体已接入（pkg 注入／核销／候选入池可用；候选分桶与批量裁定待做） |
-| 4 补约束 | 输入限在工作区内、写入保护名单、异构执行器按宿主目标核验、未声明写入检测 | 未开始 |
+| 4 补约束 | 输入限在工作区内、写入保护名单、异构执行器按宿主目标核验、未声明写入检测 | 主体已接入（`pkg create` 校验输入在工作区内，写入白名单由 hook 与 `pkg check` 把关；异构执行器按宿主目标核验待做） |
 | 5 迁移 | 把 v1 工作区迁到 v2 | 未开始 |
 
-**现在能用的**：`init`、`sync`、`doctor`、`version`，`memory` 命令组（见「记忆」），`pkg`／`status`／`inbox` 派单闭环（见 `lwk pkg --help` 与 `.agents/skills/lwk-dispatch` 技能），`adapter`／`hook` 多宿主接入（见 [docs/ADAPTER_GUIDE.md](docs/ADAPTER_GUIDE.md)），一键接入脚本，以及 `pipx`／`uv tool` 全局安装（`minimal`／`workspace` 双 profile）。
+**现在能用的**：`init`、`sync`、`doctor`、`version`，`memory` 命令组（见「记忆」），`pkg`／`status`／`inbox` 派单闭环（见「派单与验收」），`adapter`／`hook` 多宿主接入（见「多宿主接入与 Hook」与 [docs/ADAPTER_GUIDE.md](docs/ADAPTER_GUIDE.md)），一键接入脚本，全局安装（`minimal`／`workspace` 双 profile），以及 Antigravity 插件。
 
 ## 两个仓库
 
@@ -26,7 +26,7 @@ LWK 涉及两个各自独立的 git 仓库，互不包含：
 | 放什么 | 引擎与命令行、初始化与同步脚本、模板、调度技能、跨项目通用坑库、测试与文档 | 协作规范、技能、项目内容、项目记忆（决策卡与踩坑卡）、候选池、派单记录、任务档案、项目地图 |
 | 不放什么 | 任何项目的记忆、状态、记录 | 套件代码本身（以子模块引用）、运行态 |
 
-工作区通过 git 子模块 `lwk_v2/` 引用本仓库，子模块指针就是套件版本。工作区里由套件生成并维护的内容叫**受管文件**：AGENTS.md 的 LWK 托管段、CLAUDE.md、`.gitignore` 受管块、`lwk-dispatch` 技能、`.claude/skills` 链接。受管文件由 `lwk sync` 刷新，不要手改。其中 `lwk-dispatch` 技能是派单与执行的规程：Lead 怎样派，worker 怎样执行与交件，记忆怎样随派单带出去、随交件带回来。
+工作区通过 git 子模块 `lwk_v2/` 引用本仓库，子模块指针就是套件版本；也可以不挂子模块，把套件全局安装成 `lwk` 命令（配置里 `installMode` 为 `global`），工作区里只留 LWK 生成的文件。工作区里由套件生成并维护的内容叫**受管文件**：AGENTS.md 的 LWK 托管段、CLAUDE.md、`.gitignore` 受管块、`lwk-dispatch` 技能、`.claude/skills` 链接；启用了宿主 hook 时，还有工作区里的 hook 配置文件。受管文件由 `lwk sync` 刷新，不要手改。其中 `lwk-dispatch` 技能是派单与执行的规程：Lead 怎样派，worker 怎样执行与交件，记忆怎样随派单带出去、随交件带回来。
 
 ## 快速开始
 
@@ -54,7 +54,7 @@ python -X utf8 -c "import urllib.request as u;exec(u.urlopen('https://raw.github
 | 把套件接进已有项目 | 填项目根目录 | 挂子模块、生成受管文件、自检；不自动提交，给出一行建议的 `git add` |
 | 克隆一个已有的工作区 | `<目标目录> --workspace-repo <工作区地址>`，可加 `--workspace-branch <分支>` | `git clone`、检出子模块、恢复受管文件、自检 |
 
-常用参数：`--kit-url <地址>`（套件在内部镜像时替换）、`--kit-ref <分支或标签>`（缺省 `v2`）、`--name`、`--profile`、`--no-commit`。`git archive` 的分支只决定脚本版本，工作区跟踪的套件分支由 `--kit-ref` 决定。
+常用参数：`--kit-url <地址>`（套件在内部镜像时替换）、`--kit-ref <分支或标签>`（缺省 `v2`）、`--name`、`--profile minimal|workspace`（缺省 workspace）、`--mode global|submodule`（缺省 submodule；global 要求 `lwk` 已在 PATH）、`--harness <宿主列表>`、`--enable-hooks`、`--no-commit`。`git archive` 的分支只决定脚本版本，工作区跟踪的套件分支由 `--kit-ref` 决定。
 
 **克隆已有工作区的另一条路**（不走脚本）：
 
@@ -75,11 +75,15 @@ python -X utf8 lwk_v2/bin/lwk.py init
 
 **全局安装（不建子模块，接入已有项目零侵入）：**
 
+套件还没有发布到 PyPI，发布之前从套件检出安装；发布之后把 `<套件目录>` 换成 `lead-worker-kit` 即可：
+
 ```bash
-pipx install lead-worker-kit        # 或 uv tool install lead-worker-kit
+pipx install <套件目录>             # 或 uv tool install <套件目录>
 lwk init --mode global --profile minimal --target <已有项目目录>
 # minimal 零目录、不强制 MAP.md；要完整伞仓库骨架用 --profile workspace（generic 是它的别名）
 ```
+
+`pip install`（可编辑与非可编辑）、`pipx`、`uv tool` 四种装法都实机验证过：非可编辑安装时运行资产落在 Python 环境的 `share/lead-worker-kit/`，可编辑安装（`pip install -e`，适合开发套件本身）直接用检出里的。
 
 **Antigravity 插件（技能与四角色，不含 Hook）：**
 
@@ -91,7 +95,7 @@ Windows 上注意三点：命令名是 `python -X utf8`，没有 `python3`；进
 
 命令前缀 `python -X utf8 lwk_v2/bin/lwk.py`，在工作区根目录运行；macOS / Linux 把 `python` 写成 `python3`。全部命令支持 `--json`。
 
-受管文件里写的命令跟着安装方式走：套件作为子模块时是上面的 `python -X utf8 …`；`.lwk/config.json` 的 `installMode` 为 `global` 时是 `lwk`。旧配置没写 `installMode`：记了套件子模块的按子模块方式算，否则按全局安装算。
+受管文件里写的命令跟着安装方式走：套件作为子模块时是上面的 `python -X utf8 …`；`.lwk/config.json` 的 `installMode` 为 `global` 时是 `lwk`。旧配置没写 `installMode`：记了套件子模块的按子模块方式算，否则按全局安装算。不带 `--workspace` 时，安装出来的 `lwk` 按当前目录向上找工作区，找不到再退回套件所在的工作区；直接运行 `bin/lwk.py` 时反过来（原因见「设计约束」）。
 
 | 命令 | 作用 |
 |---|---|
@@ -106,13 +110,14 @@ Windows 上注意三点：命令名是 `python -X utf8`，没有 `python3`；进
 | `inbox` | 候选池：`list`、`adopt <编号> [--kind pitfall|decision]` 当场入库、`dismiss <编号> --reason` |
 | `status` | 看板：任务包各状态计数、当前激活包、候选池待裁定数、记忆健康摘要 |
 
-`doctor` 核对五类事：
+`doctor` 核对六类事：
 
-1. 套件子模块已检出、没有未提交的修改、没有被 `.gitignore` 忽略（多出的未跟踪文件只提醒）；套件的提交均已推送、当前分支不落后上游（有遗漏时提醒）。
+1. 套件：全局安装模式下只报版本；子模块方式下已检出、没有未提交的修改、没有被 `.gitignore` 忽略（多出的未跟踪文件只提醒），提交均已推送、当前分支不落后上游（有遗漏时提醒）。
 2. `.claude/skills` 是指向 `.agents/skills` 的链接。
 3. 受管文件（AGENTS.md 的 LWK 托管段、CLAUDE.md、.gitignore 受管块、lwk-dispatch 技能）与套件一致。
-4. 没有“该忽略却被跟踪”的文件；必备文件已提交；任务档案已登记到 MAP.md。
-5. 记忆卡读得出，编号与取代关系对得上（见「记忆」）。
+4. 启用了宿主 hook 时，工作区里的 hook 配置与套件生成的一致（只比对 LWK 自己的条目，用户自己加的条目与顺序不参与）。
+5. 没有“该忽略却被跟踪”的文件；必备文件已提交；目录骨架齐全；任务档案已登记到 MAP.md（minimal 骨架不强制 MAP.md）。
+6. 记忆卡读得出，编号与取代关系对得上（见「记忆」）。
 
 **更新套件**（套件远端有新提交，本工作区只是取用）：
 
@@ -122,6 +127,58 @@ python -X utf8 lwk_v2/bin/lwk.py sync
 ```
 
 然后把子模块指针和变动的受管文件一并提交。要改套件，见下一节。
+
+## 多宿主接入与 Hook
+
+同一个工作区可能由不同的宿主来跑：Antigravity、Claude Code，以及不支持 hook 的通用环境。套件把规则和宿主协议分开：规则只在 `lwk/hooks.py` 与 `lwk/pkg.py` 各写一遍；每个宿主一个薄适配器（`lwk/adapters/`），只做两件事——生成这个宿主的 hook 配置与派单指引，把宿主的输入翻译成套件的标准事件、把裁决翻译回去。
+
+| 宿主 | 规则与技能 | Hook 配置 | 只读复核 | 派单原语 |
+|---|---|---|---|---|
+| `antigravity` | `AGENTS.md` + `.agents/skills` | `.agents/hooks.json` | 角色文件的 `tools` 白名单；动态建的子代理用 `define_subagent(EnableWriteTools=False)` | `invoke_subagent`、`run_workflow` |
+| `claude-code` | `CLAUDE.md` 桥接 + `.claude/skills` 链接 | `.claude/settings.json`（只合并 LWK 自己的条目） | 工具白名单，或 `permissionMode: plan` | `Agent(isolation="worktree")` |
+| `generic` | `AGENTS.md` + `.agents/skills` | 无（靠 `lwk pkg check` 把关） | 手工的只读环境 | 手工 git worktree |
+
+`lwk adapter list` 看启用了哪些宿主，`lwk adapter show <宿主>` 看这个宿主怎么派单，`lwk adapter enable|disable <宿主>` 改启用列表（改完运行 `lwk sync`）。旧配置没写启用列表时，默认启用 `claude-code` 与 `generic`。
+
+Hook 缺省不启用。要用时在初始化那一步加 `--enable-hooks`（已有工作区把 `.lwk/config.json` 的 `hooksEnabled` 设为 `true`），再运行 `lwk sync`：
+
+- **只注册到项目级**：配置写在工作区里的 `.agents/hooks.json`、`.claude/settings.json`，不碰任何用户级配置；Antigravity 插件也不带 hook。
+- **四个事件**，每次都调 `lwk hook <宿主> <事件>`：
+
+| 事件 | 做什么 |
+|---|---|
+| 会话开始 | 把生效的常驻协议与当前活跃包注入会话 |
+| 写文件之前 | 有活跃写包时，写入路径必须落在包的写入白名单内，否则拦下（包自己的目录天然可写） |
+| 执行 `git commit` 之前 | 暂存区里有运行态文件（缓存、锁等），或记忆卡有判失败的损坏，就拦下 |
+| 收工之前 | 有活跃写包而回执没写完（缺节或还是占位）就拦下；宿主已经在续跑时不再拦，防死循环 |
+
+- **不在 LWK 工作区里一律静默放行**：输出为空、退出码 0，单次约 0.1 秒（主要是 Python 进程启动）。
+- **排查**：`lwk hook <宿主> <事件> --dry-run` 打印裁决与理由，退出码恒为 0；`--input-file <文件>` 喂一份保存下来的宿主输入。
+
+接入一个新宿主见 [docs/ADAPTER_GUIDE.md](docs/ADAPTER_GUIDE.md)。
+
+## 派单与验收
+
+大任务由 Lead 拆成任务包派给 worker。一个包一个目录 `.lwk/records/<包编号>/`：`meta.json`（元数据与审计）、`dispatch.md`（派发卡）、`receipt.md`（回执）。规程在 `lwk-dispatch` 技能，这里只说命令怎么串起来：
+
+| 步骤 | 命令 | 做什么 |
+|---|---|---|
+| 派单 | `lwk pkg create --id <编号> --tier S\|M\|L --role <角色> --goal "目标与验收判据" --allow "glob,…"` | 冻结输入文件（必须在工作区内，记路径与 SHA256）与基准提交；按阶段、关键词、角色召回记忆，写进派发卡；生成六节回执模板。可加 `--inputs`、`--stage`、`--query`。复核包（challenger）必须再给 `--executor` 与 `--review-mode` |
+| 激活 | `lwk pkg activate <编号>` | 记下当前活跃的写包；worker 会话以环境变量 `LWK_ACTIVE_PKG=<编号>` 认领，启用了 hook 的宿主据此守界 |
+| 自检 | `lwk pkg check <编号> [--receipt <另一份回执>]` | 五项核查，全过才转 `checked`；任一项不过，命令以非零退出 |
+| 收件 | `lwk pkg accept <编号>` | 只收 `checked` 的包，防重复收件，自动清掉活跃标记。退修用 `lwk pkg reject <编号> --reason "退修点"`，状态回到 `dispatched` |
+| 裁定 | `lwk inbox list`，然后 `lwk inbox adopt <候选编号> [--kind pitfall\|decision]` 或 `lwk inbox dismiss <候选编号> --reason "…"` | 回执带回的候选当场裁定：入库成记忆卡，或写明不采纳的理由 |
+| 看进度 | `lwk status [--json]` | 各状态的包、当前活跃包、待裁定候选数、记忆健康摘要 |
+
+`lwk pkg check` 的五项核查：
+
+1. **越界**：基准提交以来的全部改动（新增、修改、删除、改名，含未跟踪与已提交的）逐个对写入白名单。豁免的只有当前包自己的目录、候选池 `.lwk/inbox.jsonl` 与运行态；要改记忆卡，白名单里显式写 `.lwk/memory/**`。改名的原路径一并算，堵住“把白名单外的文件改名挪进来”。子模块里的改动按子模块内部的文件路径判定：白名单写 `lwk_v2/**` 就覆盖套件子模块里的改动，报越界时报的也是子模块里的那个文件。
+2. **回执**：六个必填小节齐全，没有留下占位。
+3. **记忆核销**：派发时注入的每张卡，回执里都要写明落实到了哪里；只写“已阅读”不通过。
+4. **盲审声明**：复核包要声明实际执行者与盲审方式——`cross_engine`（跨引擎异构盲审）或 `same_host_isolated`（同宿主的独立干净上下文加只读角色）。
+5. **候选入池**：回执里的候选按内容指纹去重后写进候选池。
+
+没启用 hook 的宿主，越界与回执全靠 `lwk pkg check` 把关；启用了，写文件、提交、收工三处另有硬门禁。包的收尾还有 `lwk pkg abandon <编号> --reason`（放弃）与 `lwk pkg supersede <旧编号> --by <新编号>`（被已创建的新包取代）；`lwk pkg list [--status]` 与 `lwk pkg show <编号>` 看包。
 
 ## 发现套件问题就修
 
@@ -245,9 +302,9 @@ updated: 2026-12-04
 | `tmp/` `**/harness/tmp/` | 临时文件 |
 | `__pycache__/` `*.pyc` `.zcode/workflow-runs/` `.zcode/workflow-drafts/` 等 | 缓存与宿主运行时 |
 
-**套件仓库，入库：** `bin/` `lwk/` `templates/` `docs/` `memory/` `packs/` `workflows/` `tests/`，以及 `README.md` `MAP.md` `CHANGELOG.md` `VERSION` `AGENTS.md` `CLAUDE.md` `.gitignore` `.gitattributes`。
+**套件仓库，入库：** `bin/` `lwk/` `templates/` `docs/` `memory/` `packs/` `workflows/` `integrations/` `tests/`，以及 `pyproject.toml` `README.md` `MAP.md` `CHANGELOG.md` `VERSION` `AGENTS.md` `CLAUDE.md` `.gitignore` `.gitattributes`。
 
-**套件仓库，忽略：** `.lwk/`（套件仓库里禁止出现运行态）、`tmp/` `tests/.work/`、`__pycache__/` `*.pyc` `.pytest_cache/`、`dist/` `build/`。
+**套件仓库，忽略：** `.lwk/`（套件仓库里禁止出现运行态）、`tmp/` `tests/.work/`、`__pycache__/` `*.pyc` `.pytest_cache/`、`dist/` `build/` `*.egg-info/`。
 
 工作区的忽略规则分两段：基础段归工作区所有，可自行增删；受管段由 `lwk sync` 维护，来自 `lwk/policy.py`，那里是口径的唯一真源。
 
@@ -263,18 +320,27 @@ updated: 2026-12-04
 ## 仓库结构
 
 ```
-bin/lwk.py       命令入口
-docs/setup.py    一键接入脚本：从远端取来执行，建伞仓库、挂子模块、初始化并自检
+bin/lwk.py       命令入口（免安装的调用方式）
+pyproject.toml   零依赖打包：全局安装产出 lwk 命令，运行资产装到 share 目录
+docs/setup.py    一键接入脚本：从远端取来执行，建伞仓库或用全局 lwk 接入、初始化并自检
+docs/ADAPTER_GUIDE.md   新增宿主适配器的指南
+docs/legacy-packs/      v1 的 20 个细分角色存档（仅作灵感参考）
 lwk/
-  policy.py      入库与忽略口径（唯一真源）：忽略项、目录骨架、必备文件、换行规则
+  __init__.py    版本、运行资产根目录、工作区定位
+  policy.py      入库与忽略口径（唯一真源）：忽略项、目录骨架（minimal／workspace）、必备文件、换行规则
   render.py      模板渲染
   install.py     init / sync / doctor
-  files.py       写文件的统一做法：内容不变不写，先落临时文件再改名
+  files.py       写文件的统一做法：内容不变不写，先落临时文件再改名，沿用原有换行风格
   memory.py      项目记忆：卡片读写、核对、召回与整理
+  hooks.py       统一 Hook 内核：四个标准事件的门禁判断
+  adapters/      宿主适配层：契约与 Antigravity／Claude Code／通用三个薄适配器
+  pkg.py         派单与验收引擎：任务包、pkg check 五项核查、候选池、看板
   cli.py         命令行
-templates/       工作区模板：协作规范通用段、LWK 托管段、CLAUDE.md、MAP.md、配置、调度技能
+templates/       工作区模板：协作规范通用段（workspace 与 minimal 两版）、LWK 托管段、CLAUDE.md、MAP.md、配置、调度技能
 memory/cards/    跨项目通用坑卡（GPIT-001 起），召回时一并参与，工作区里只读
-packs/ workflows/  v1 的可选角色包与批处理模板（去留待定，v2 引擎尚未使用）
+packs/core/      对齐 v2 的四个核心角色：lead、builder、challenger、integrator
+workflows/       高扇出工作流模板（.js 与 .py 双运行时）
+integrations/antigravity-plugin/   Antigravity 插件：技能与四角色，不含 hook
 tests/           测试
 ```
 
@@ -283,6 +349,8 @@ tests/           测试
 - 不写项目专属的路径、词汇或模型名；项目约定一律由工作区 `AGENTS.md` 的「项目派单约定」承载。
 - 套件在工作区里就地修复：Lead 发现套件问题，在该工作区的子模块里修、验证、提交；推送前经用户确认；再提交工作区的子模块指针。子模块里只放套件自己的改动。
 - 定位工作区看命令是怎么调用的：安装出来的 `lwk` 命令按当前目录向上找，找不到再退回套件所在的工作区；直接运行套件检出里的 `bin/lwk.py` 时反过来，套件所在的工作区优先（命令常以绝对路径从别处调用）。要指向别的工作区，显式传 `--workspace`。
+- 规则只写一遍：宿主适配器只做配置生成与格式翻译，白名单、召回、回执核查都在内核里。
+- Hook 只注册到项目级配置，不写用户级；没有显式启用（配置的 `hooksEnabled` 不为 true）就不生成任何 hook 配置。
 - 不改动其他版本的工作区：`.lwk/config.json` 的 `schemaVersion` 不是 2 时，`init` 与 `sync` 在动盘之前直接拒绝。
 - 写文件先落临时文件再改名，改名遇占用则退避重试；内容不变不写。临时文件名带进程号与随机后缀，多个 worker 并发写同一个文件互不干扰；写失败不留临时文件。
 - 写回已存在的受管文件时沿用它的换行风格：CRLF 文件不会因为一次 `sync` 整篇变成 LF。
@@ -292,8 +360,10 @@ tests/           测试
 ## 开发
 
 ```bash
-python -X utf8 -m py_compile bin/lwk.py lwk/__init__.py lwk/policy.py lwk/render.py lwk/files.py lwk/memory.py lwk/install.py lwk/cli.py docs/setup.py tests/test_install.py tests/test_setup.py tests/test_memory.py
+python -X utf8 -m py_compile bin/lwk.py docs/setup.py lwk/*.py lwk/adapters/*.py tests/*.py   # workflows/ 下是宿主脚本，不参与
 python -X utf8 -m unittest discover -s tests -v
 ```
+
+全量测试约 6 分钟。只跑一组用例：`python -X utf8 -m unittest discover -s tests -p test_pkg.py -k <用例名关键字>`。
 
 测试在临时目录里建工作区，不触碰真实仓库。在工作区的子模块里修复套件时，上面的命令在子模块目录下运行。
