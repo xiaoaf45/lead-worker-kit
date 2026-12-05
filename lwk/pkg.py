@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import norm_posix, now_iso, sha256_file
-from .adapters import detect_harnesses, get_adapter
+from .adapters import detect_harnesses, get_adapter, list_adapters
 from .files import write_text
 from .hooks import (
     RECEIPT_NAME,
@@ -139,15 +139,22 @@ def freeze_inputs(ws: Path, inputs: Tuple[str, ...]) -> Dict[str, str]:
     return frozen
 
 
-def _host_guide(ws: Path, ctx: Dict[str, str]) -> str:
-    """当前工作区探测到的宿主的派单提示；有专用宿主就用它，否则用通用做法。"""
-    named = [name for name in detect_harnesses(ws) if name != "generic"]
+def _host_guide(ws: Path, ctx: Dict[str, str], recorded: Optional[List[str]] = None) -> str:
+    """当前工作区宿主的派单提示：配置里记了专用宿主就按它，配置没记再探测文件系统，最后退回通用做法。
+
+    只探测会漏：minimal + antigravity 没开 hook 时文件系统里没有宿主痕迹（无 .agents/hooks.json），
+    派发卡会退回通用提示，而配置的 harnesses 明确记着 antigravity。
+    """
+    known = {a.capabilities.name for a in list_adapters()}
+    named = [h for h in recorded or [] if h != "generic" and h in known]
+    if not named:
+        named = [h for h in detect_harnesses(ws) if h != "generic"]
     if named:
         return get_adapter(named[0]).dispatch_guide(ctx)
     return get_adapter("generic").dispatch_guide(ctx)
 
 
-def render_dispatch(ws: Path, meta: Dict[str, Any], cards: List[Any], ctx: Dict[str, str]) -> str:
+def render_dispatch(ws: Path, meta: Dict[str, Any], cards: List[Any], ctx: Dict[str, str], recorded: Optional[List[str]] = None) -> str:
     inputs = "；".join(f"`{p}`（SHA256 {h[:12]}…）" for p, h in (meta.get("inputs") or {}).items()) or "（无冻结输入）"
     globs = "、".join(f"`{g}`" for g in meta.get("allowedWriteGlobs") or [])
     lines = [
@@ -164,9 +171,18 @@ def render_dispatch(ws: Path, meta: Dict[str, Any], cards: List[Any], ctx: Dict[
         "## 注入的记忆全文",
         "",
     ]
+    # 按 injectedMemoryIds 的顺序输出（召回把常驻协议排在最前，注入顺序就是阅读顺序），
+    # 不按卡片编号的字母序；不在注入名单里的卡（不应出现）附在最后，不静默丢
+    by_id = {c.id: c for c in cards}
+    injected = meta.get("injectedMemoryIds") or []
+    for card_id in injected:
+        c = by_id.get(card_id)
+        if c is not None:
+            lines += [f"### {c.id} {c.title}", "", c.body, ""]
     for c in cards:
-        lines += [f"### {c.id} {c.title}", "", c.body, ""]
-    lines += ["## 当前宿主的派单提示", "", _host_guide(ws, ctx)]
+        if c.id not in injected:
+            lines += [f"### {c.id} {c.title}", "", c.body, ""]
+    lines += ["## 当前宿主的派单提示", "", _host_guide(ws, ctx, recorded)]
     return "\n".join(lines) + "\n"
 
 
@@ -244,7 +260,7 @@ def create_pkg(
         "history": [],
     }
     save_meta(ws, pkg_id, meta, f"创建并派发（tier {tier}，role {role.strip()}）")
-    write_text(dir_ / "dispatch.md", render_dispatch(ws, meta, [c for c in cards if c.id in injected], ctx))
+    write_text(dir_ / "dispatch.md", render_dispatch(ws, meta, [c for c in cards if c.id in injected], ctx, cfg.get("harnesses") or []))
     write_text(dir_ / RECEIPT_NAME, render_receipt(pkg_id))
     return meta
 
@@ -409,6 +425,11 @@ def _check_receipt(ws: Path, meta: Dict[str, Any], receipt_override: str) -> Tup
     return "ok", "回执六个小节齐全，没有占位词", text
 
 
+# 落点凭据里的文件名：带常见后缀的词（README.md、pyproject.toml 这类不带斜杠的根目录文件也算）。
+# 前半段至少要有一个字母，纯数字的“3.5”（章节号）不算落点。
+EVIDENCE_RE = re.compile(r"\b(?=[\w.-]*[A-Za-z])[\w.-]+\.[A-Za-z0-9]{1,8}\b")
+
+
 def _check_memory_lines(meta: Dict[str, Any], receipt_text: str) -> Tuple[str, str]:
     ids = meta.get("injectedMemoryIds") or []
     if not ids:
@@ -421,14 +442,14 @@ def _check_memory_lines(meta: Dict[str, Any], receipt_text: str) -> Tuple[str, s
         if where is None:
             absent.append(card_id)
             continue
-        # 命中行连同下一行要有落实的凭据：文件路径，或写明“不适用”的理由；只写“已阅读”不算。
+        # 命中行连同下一行要有落实的凭据：文件路径、带后缀的文件名，或写明“不适用”的理由；只写“已阅读”不算。
         context = "\n".join(lines[where : where + 2]).replace(card_id, "")
-        if "/" not in context and "\\" not in context and "不适用" not in context:
+        if "/" not in context and "\\" not in context and "不适用" not in context and not EVIDENCE_RE.search(context):
             lazy.append(card_id)
     if absent:
         return "fail", f"注入的记忆没有在回执里逐条落实：{'、'.join(absent)}"
     if lazy:
-        return "fail", f"这些记忆没有给出落点（文件路径）或不适用的理由：{'、'.join(lazy)}"
+        return "fail", f"这些记忆没有给出落点（文件路径或文件名）或不适用的理由：{'、'.join(lazy)}"
     return "ok", f"注入的 {len(ids)} 条记忆逐条落实"
 
 

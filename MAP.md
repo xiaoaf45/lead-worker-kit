@@ -15,7 +15,7 @@
 | [lwk/files.py](lwk/files.py) | 写文件的统一做法：内容不变不写，先落临时文件再改名（临时文件名带进程号与随机后缀，写失败清理残留），改名遇占用退避重试；写回时沿用原有换行风格 |
 | [lwk/memory.py](lwk/memory.py) | 项目记忆：卡片的读写、核对与召回（常驻协议、坑卡、决策；`recall` 先按阶段与角色再按触发词，带关键词时必含常驻协议，短 ASCII 词按整词匹配）；整理——写之前查重、按天去重记录召回命中、`review` 清单、退役时写明由谁接管 |
 | [lwk/adapters/](lwk/adapters/) · [lwk/hooks.py](lwk/hooks.py) | 多宿主适配层与统一 Hook 内核：三个薄适配器（Antigravity、Claude Code、generic）只做配置生成与 JSON 翻译；四个标准事件的门禁判断（非 LWK 工作区静默放行；事件按宿主给的目录或当前目录定位工作区，不回落到套件自己的工作区）。接入新宿主见 [docs/ADAPTER_GUIDE.md](docs/ADAPTER_GUIDE.md) |
-| [lwk/pkg.py](lwk/pkg.py) | 派单与验收引擎：包级存储（meta／派发卡／回执）、状态机、`pkg check` 五项核查（越界——读不到 git 状态判失败、子模块按内部文件判定且不被配置藏住；回执；记忆核销；盲审声明——复核包创建时就要给全；候选入池）、候选池与看板 |
+| [lwk/pkg.py](lwk/pkg.py) | 派单与验收引擎：包级存储（meta／派发卡／回执）、状态机、`pkg check` 五项核查（越界——读不到 git 状态判失败、子模块按内部文件判定且不被配置藏住；回执；记忆核销——根目录文件名也算落点；盲审声明——复核包创建时就要给全；候选入池）、候选池与看板；派发卡按配置的 harnesses 给宿主提示、注入记忆按注入顺序排全文 |
 | [lwk/cli.py](lwk/cli.py) | 命令行解析与输出（`init`／`sync`／`doctor`／`memory`／`adapter`／`hook`／`pkg`／`inbox`／`status`） |
 | [templates/agents.md](templates/agents.md) | 工作区协作规范通用段（提交规范、任务管理、目录与数据规范、临时文件、项目派单约定占位）；`agents_minimal.md` 是 minimal 骨架用的中性版（无中文 commit 强约束、无目录强约束） |
 | [templates/agents_lwk_section.md](templates/agents_lwk_section.md) | AGENTS.md 的 LWK 托管段：套件、就地修复套件的规程（四步，推送前经用户确认）、技能、入库口径、记忆、派单与执行、提交前自检 |
@@ -28,5 +28,5 @@
 | [docs/legacy-packs/](docs/legacy-packs/) | v1 的 20 个细分角色存档（仅作灵感参考，非活跃契约） |
 | [workflows/](workflows/) | 内环批处理工作流模板（`.js` 与 `.py` 双运行时）：高扇出采集与全分母核查，`agent()` 支持 `model`／`typeName` 调档位 |
 | [integrations/antigravity-plugin/](integrations/antigravity-plugin/) | Antigravity 插件：lwk-dispatch 技能与四角色（与套件模板逐字同步，单测锁定）；不含 hooks.json（Hook 只走项目级，DEC-007） |
-| [tests/test_install.py](tests/test_install.py) · [tests/test_setup.py](tests/test_setup.py) · [tests/test_memory.py](tests/test_memory.py) · [tests/test_adapters.py](tests/test_adapters.py) · [tests/test_hooks.py](tests/test_hooks.py) · [tests/test_pkg.py](tests/test_pkg.py) · [tests/test_plugin.py](tests/test_plugin.py) · [tests/test_entry.py](tests/test_entry.py) | init / sync / doctor 行为测试（39 项）；一键接入脚本行为测试（14 项）；项目记忆行为测试（44 项）；适配器契约与协议测试（24 项）；Hook 内核测试（34 项）；派单引擎测试（20 项）；插件结构与同步测试（4 项）；模块入口测试（1 项） |
+| [tests/test_install.py](tests/test_install.py) · [tests/test_setup.py](tests/test_setup.py) · [tests/test_memory.py](tests/test_memory.py) · [tests/test_adapters.py](tests/test_adapters.py) · [tests/test_hooks.py](tests/test_hooks.py) · [tests/test_pkg.py](tests/test_pkg.py) · [tests/test_plugin.py](tests/test_plugin.py) · [tests/test_entry.py](tests/test_entry.py) | init / sync / doctor 行为测试（39 项）；一键接入脚本行为测试（14 项）；项目记忆行为测试（44 项）；适配器契约与协议测试（24 项）；Hook 内核测试（34 项）；派单引擎测试（22 项）；插件结构与同步测试（5 项）；模块入口测试（1 项） |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更记录 |

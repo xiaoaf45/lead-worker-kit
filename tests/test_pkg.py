@@ -342,6 +342,37 @@ class PkgTests(unittest.TestCase):
         self.assertIn("缺少必填小节", next(c for c in rep["checks"] if c["name"] == "receipt")["detail"])
         path.unlink()
 
+    def test_dispatch_guide_follows_configured_harness(self):
+        """派发卡的宿主提示先看配置的 harnesses，配置没记再探测文件系统。
+
+        minimal + antigravity 没开 hook 时文件系统里没有宿主痕迹（无 .agents/hooks.json），
+        只探测会把派发卡退回通用提示。
+        """
+        self.create()
+        dispatch = (self.ws / ".lwk" / "records" / PKG / "dispatch.md").read_text(encoding="utf-8")
+        self.assertIn("在通用环境里派单", dispatch, "裸配置（未记 harnesses，文件系统里也没宿主）退回通用提示")
+
+        cfg = json.loads((self.ws / ".lwk" / "config.json").read_text(encoding="utf-8"))
+        cfg["harnesses"] = ["antigravity"]
+        (self.ws / ".lwk" / "config.json").write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+        self.create("pkg-a", tier="S", role="builder", goal="x", allow=["doc/**"])
+        dispatch = (self.ws / ".lwk" / "records" / "pkg-a" / "dispatch.md").read_text(encoding="utf-8")
+        self.assertIn("在 Antigravity 里派单", dispatch, "配置记了 antigravity 就按它，哪怕 hook 未启用")
+        self.assertIn("invoke_subagent", dispatch)
+
+    def test_dispatch_lists_memory_in_injected_order(self):
+        """注入的记忆全文按 injectedMemoryIds 的顺序输出（常驻协议在最前），不按编号字母序。"""
+        add_card(self.ws, kind="pitfall", title="乙坑", keywords=("链接",), body="## 现象\n\n乙\n")
+        add_card(self.ws, kind="pitfall", title="丙坑", keywords=("提交",), body="## 现象\n\n丙\n")
+        meta = self.create(query=["链接", "提交"])
+        ids = meta["injectedMemoryIds"]
+        self.assertEqual(ids[0], "PRO-001", "常驻协议必被注入且置顶")
+        self.assertGreaterEqual(len(ids), 3, "两条关键词命中的坑卡都被注入")
+        dispatch = (self.ws / ".lwk" / "records" / PKG / "dispatch.md").read_text(encoding="utf-8")
+        section = dispatch.split("## 注入的记忆全文", 1)[1].split("## 当前宿主的派单提示", 1)[0]
+        positions = [section.index(f"### {cid} ") for cid in ids]
+        self.assertEqual(positions, sorted(positions), "全文小节与注入顺序一致")
+
     def test_check_memory_verification(self):
         self.create()
         meta = pkg.load_meta(self.ws, PKG)
@@ -361,6 +392,17 @@ class PkgTests(unittest.TestCase):
         self.assertEqual(memory["status"], "fail", memory["detail"])
         self.assertIn("没有给出落点", memory["detail"], "只写“已阅读”不算落实")
         self.assertIn("PRO-001", memory["detail"])
+
+        self.fill_receipt(memory_line=(others + "\n" if others else "") + "PRO-001 已阅读，详见 3.5 节")
+        rep = pkg.check_pkg(self.ws, PKG)
+        memory = next(c for c in rep["checks"] if c["name"] == "memory")
+        self.assertEqual(memory["status"], "fail", memory["detail"])
+        self.assertIn("没有给出落点", memory["detail"], "纯数字的章节号（3.5）不算落点，仍拦敷衍")
+
+        self.fill_receipt(memory_line=(others + "\n" if others else "") + "PRO-001 落实到 README.md 的提交规范一节")
+        rep = pkg.check_pkg(self.ws, PKG)
+        memory = next(c for c in rep["checks"] if c["name"] == "memory")
+        self.assertEqual(memory["status"], "ok", f"根目录文件不带斜杠（README.md）也算落点：{memory['detail']}")
 
         self.fill_receipt(memory_line=(others + "\n" if others else "") + "PRO-001 不适用：本包不含推送动作")
         rep = pkg.check_pkg(self.ws, PKG)
