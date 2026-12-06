@@ -18,7 +18,7 @@ from . import norm_posix
 from .adapters import CanonicalHookDecision, CanonicalHookEvent, get_adapter, json_text
 from .install import load_config
 from .memory import load_cards, validate
-from .policy import runtime_violation
+from .policy import runtime_violation, workflow_mode
 
 RECEIPT_NAME = "receipt.md"
 PLACEHOLDER_MARKS = ("（待填写）", "TODO")  # 回执还是模板时算没写
@@ -158,6 +158,15 @@ def _session_start(ws: Path, ev: CanonicalHookEvent) -> CanonicalHookDecision:
                 text += f"\n只许写：{', '.join(map(str, globs))}"
         else:
             text += f"\n\n活跃派发包 {pkg}（meta.json 读不出）"
+    try:
+        cfg = load_config(ws)
+    except (OSError, ValueError):
+        cfg = {}
+    if workflow_mode(cfg) == "prototype":
+        text += (
+            "\n\n当前工作模式：prototype（原型探索：单会话快速迭代免建包，"
+            "仅在并行协作或高风险改动时按需建包；常驻协议与外部只读红线仍生效）。"
+        )
     return CanonicalHookDecision(allow=True, inject_text=text)
 
 

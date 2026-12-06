@@ -420,6 +420,32 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(check["status"], "warn")
         self.assertIn(f"常驻协议 {mem.PROTOCOL_CAP + 1} 条，超过上限 {mem.PROTOCOL_CAP}", check["detail"])
 
+    def test_pitfall_cap_warns_but_does_not_block(self):
+        for i in range(mem.PITFALL_CAP):
+            self.add("pitfall", f"坑卡 {i}", "--body", BODY)
+        cards, _ = mem.load_cards(self.ws, strict=False, origin="project")
+        self.assertFalse(
+            [p for p in mem.validate(cards) if "坑卡" in p.message], f"{mem.PITFALL_CAP} 条是建议上限之内，不提醒"
+        )
+        self.assertEqual(self.memory_check()["status"], "ok")
+        self.assertTrue(doctor_workspace(self.ws)["ok"])
+
+        self.add("pitfall", f"坑卡 {mem.PITFALL_CAP}", "--body", BODY)
+        cards, _ = mem.load_cards(self.ws, strict=False, origin="project")
+        warns = [p for p in mem.validate(cards) if "坑卡" in p.message]
+        self.assertEqual(len(warns), 1)
+        self.assertEqual(warns[0].level, "warn", "软上限只提醒，不阻断提交")
+        self.assertIn(f"生效坑卡 {mem.PITFALL_CAP + 1} 条，超过建议上限 {mem.PITFALL_CAP}", warns[0].message)
+
+        check = self.memory_check()
+        self.assertEqual(check["status"], "warn")
+        self.assertIn("超过建议上限", check["detail"])
+        self.assertTrue(doctor_workspace(self.ws)["ok"], "warn 不影响 doctor 的总体结论")
+
+        rep = mem.review(self.ws)
+        self.assertTrue(any("超过建议上限" in p for p in rep["problems"]), "memory review 的 problems 同样列出")
+        self.assertIn("超过建议上限", self.ok("review"), "命令行整理清单也要看得到")
+
     # ───────────────────────── 整理：写之前查重 ─────────────────────────
 
     def test_add_refuses_likely_duplicates_unless_forced(self):

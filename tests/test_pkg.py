@@ -18,7 +18,7 @@ KIT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT_ROOT))
 
 from lwk import cli, hooks, pkg  # noqa: E402
-from lwk.memory import CardError, add_card, read_card  # noqa: E402
+from lwk.memory import CardError, PITFALL_CAP, add_card, read_card  # noqa: E402
 from lwk.pkg import PkgError, RECEIPT_SECTIONS  # noqa: E402
 
 GIT_IDENTITY = ("-c", "user.name=lwk-test", "-c", "user.email=lwk-test@example.invalid")
@@ -450,6 +450,131 @@ class PkgTests(unittest.TestCase):
         )
         self.assertEqual([e["status"] for e in entries], ["pending", "pending", "pending"])
 
+    # ───────────────────────── 盲审分级与退修熔断 ─────────────────────────
+
+    def set_mode(self, mode: str) -> None:
+        path = self.ws / ".lwk" / "config.json"
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        cfg["workflowMode"] = mode
+        path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+    def test_create_max_rejects_validation_and_priority(self):
+        with self.assertRaises(PkgError) as ctx:
+            self.create(max_rejects=-1)
+        self.assertIn("不能为负数", str(ctx.exception))
+
+        self.assertEqual(self.create()["maxRejectRounds"], 2, "production 缺省 2 轮")
+        self.assertEqual(self.create("pkg-zero", max_rejects=0)["maxRejectRounds"], 0, "0 表示不限")
+        self.assertEqual(self.create("pkg-n", max_rejects=7)["maxRejectRounds"], 7, "命令行参数优先")
+
+        cfg = json.loads((self.ws / ".lwk" / "config.json").read_text(encoding="utf-8"))
+        cfg["maxRejectRounds"] = 5
+        (self.ws / ".lwk" / "config.json").write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+        self.assertEqual(self.create("pkg-cfg")["maxRejectRounds"], 5, "配置次之")
+        self.assertEqual(self.create("pkg-cfg-override", max_rejects=3)["maxRejectRounds"], 3, "显式参数最高优先")
+
+        self.ok("pkg", "create", "--id", "pkg-cli-flag", "--tier", "S", "--role", "builder",
+                "--goal", "x", "--allow", "doc/**", "--max-rejects", "0")
+        self.assertEqual(pkg.load_meta(self.ws, "pkg-cli-flag")["maxRejectRounds"], 0, "命令行 --max-rejects 0 写入不限")
+
+    def test_reject_only_p0_unless_forced(self):
+        self.create()
+        for severity in ("P1", "P2"):
+            with self.subTest(severity=severity):
+                with self.assertRaises(PkgError) as ctx:
+                    pkg.reject_pkg(self.ws, PKG, "建议性缺陷", severity=severity)
+                self.assertIn("仅 P0", str(ctx.exception))
+        with self.assertRaises(PkgError) as ctx:
+            pkg.reject_pkg(self.ws, PKG, "x", severity="P9")
+        self.assertIn("不合规", str(ctx.exception))
+
+        out = pkg.reject_pkg(self.ws, PKG, "主流程阻断", severity="P0")
+        self.assertEqual((out["status"], out["severity"], out["rejectCount"], out["escalated"]), ("dispatched", "P0", 1, False))
+        out = pkg.reject_pkg(self.ws, PKG, "确需强制", severity="P1", force=True)
+        self.assertEqual((out["status"], out["severity"], out["rejectCount"]), ("dispatched", "P1", 2))
+
+        # 命令行走同样的分级拦截与 --force 放行
+        self.create("pkg-cli", tier="S", role="builder", goal="x", allow=["doc/**"])
+        out_buf, err_buf = StringIO(), StringIO()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            code = cli.main(["--workspace", str(self.ws), "pkg", "reject", "pkg-cli", "--reason", "建议项", "--severity", "P1"])
+        self.assertEqual(code, 1)
+        self.assertIn("仅 P0", err_buf.getvalue())
+        out_buf, err_buf = StringIO(), StringIO()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            code = cli.main(
+                ["--workspace", str(self.ws), "pkg", "reject", "pkg-cli", "--reason", "确需强制", "--severity", "P1", "--force"]
+            )
+        self.assertEqual(code, 0, err_buf.getvalue())
+        self.assertIn("已退修 pkg-cli（回 dispatched，P1", out_buf.getvalue())
+
+        out_buf, err_buf = StringIO(), StringIO()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            code = cli.main(["--workspace", str(self.ws), "pkg", "reject", "pkg-cli", "--reason", "阻断项", "--severity", "P0"])
+        self.assertEqual(code, 0, err_buf.getvalue())
+        self.assertIn("已退修 pkg-cli（回 dispatched，P0 第 2/2 轮）", out_buf.getvalue())
+
+    def scale_rejects(self, pkg_id: str, times: int) -> list:
+        return [pkg.reject_pkg(self.ws, pkg_id, f"第 {i + 1} 次 P0 缺陷", severity="P0") for i in range(times)]
+
+    def test_reject_breaker_prototype_defaults_to_one_round(self):
+        self.set_mode("prototype")
+        self.create()
+        pkg.activate(self.ws, PKG)
+        out = self.scale_rejects(PKG, 1)[0]
+        self.assertEqual((out["status"], out["rejectCount"], out["maxRejectRounds"], out["escalated"]), ("dispatched", 1, 1, False))
+        self.assertEqual(hooks.active_pkg_id(self.ws), PKG, "未熔断时不动激活状态")
+
+        out = self.scale_rejects(PKG, 1)[0]
+        self.assertTrue(out["escalated"])
+        self.assertEqual((out["status"], out["rejectCount"], out["maxRejectRounds"]), ("escalated", 2, 1))
+        meta = pkg.load_meta(self.ws, PKG)
+        self.assertEqual(meta["status"], "escalated")
+        self.assertIn("超过上限 1 轮", json.dumps(meta["history"], ensure_ascii=False))
+        self.assertEqual(hooks.active_pkg_id(self.ws), "", "熔断挂起时解除激活锁")
+
+    def test_reject_breaker_production_defaults_to_two_rounds(self):
+        self.create()
+        outs = self.scale_rejects(PKG, 3)
+        self.assertEqual([(o["status"], o["rejectCount"], o["escalated"]) for o in outs],
+                         [("dispatched", 1, False), ("dispatched", 2, False), ("escalated", 3, True)])
+
+        self.create("pkg-unlimited", tier="S", role="builder", goal="x", allow=["doc/**"], max_rejects=0)
+        outs = self.scale_rejects("pkg-unlimited", 4)
+        self.assertTrue(all(o["status"] == "dispatched" and o["maxRejectRounds"] == 0 for o in outs), "0 表示不限轮数")
+
+        cfg = json.loads((self.ws / ".lwk" / "config.json").read_text(encoding="utf-8"))
+        cfg["maxRejectRounds"] = 1
+        (self.ws / ".lwk" / "config.json").write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+        self.create("pkg-cfg", tier="S", role="builder", goal="x", allow=["doc/**"])
+        outs = self.scale_rejects("pkg-cfg", 2)
+        self.assertEqual([(o["status"], o["rejectCount"]) for o in outs], [("dispatched", 1), ("escalated", 2)], "配置覆盖模式默认")
+
+    def test_escalated_blocks_accept_and_check_but_allows_closing_actions(self):
+        self.create()
+        self.scale_rejects(PKG, 3)  # production 默认 2 轮，第 3 次熔断
+        self.assertEqual(pkg.load_meta(self.ws, PKG)["status"], "escalated")
+        with self.assertRaises(PkgError):
+            pkg.check_pkg(self.ws, PKG)
+        with self.assertRaises(PkgError):
+            pkg.accept_pkg(self.ws, PKG)
+        with self.assertRaises(PkgError) as ctx:
+            pkg.reject_pkg(self.ws, PKG, "再次退修")
+        self.assertIn("已挂起待裁定", str(ctx.exception))
+
+        out = pkg.reject_pkg(self.ws, PKG, "有权人授权强行重派", force=True)
+        self.assertEqual((out["status"], out["escalated"], out["rejectCount"]), ("dispatched", False, 4), "force 从挂起恢复")
+
+        self.create("pkg-ab", tier="S", role="builder", goal="x", allow=["doc/**"])
+        self.scale_rejects("pkg-ab", 3)
+        self.assertEqual(pkg.abandon_pkg(self.ws, "pkg-ab", "需求取消")["status"], "abandoned")
+
+        self.create("pkg-old", tier="S", role="builder", goal="x", allow=["doc/**"])
+        self.scale_rejects("pkg-old", 3)
+        self.create("pkg-new", tier="S", role="builder", goal="x", allow=["doc/**"])
+        self.assertEqual(pkg.supersede_pkg(self.ws, "pkg-old", "pkg-new")["old"], "pkg-old")
+        self.assertEqual(pkg.load_meta(self.ws, "pkg-old")["status"], "superseded")
+
     # ───────────────────────── 状态机 ─────────────────────────
 
     def test_lifecycle_accept_reject_abandon_supersede(self):
@@ -511,6 +636,31 @@ class PkgTests(unittest.TestCase):
             pkg.adopt_candidate(self.ws, "cand-999")
         self.assertEqual([e["cid"] for e in pkg.inbox_entries(self.ws, ) if e["status"] == "pending"], [])
 
+    def test_inbox_adopt_warns_when_pitfalls_exceed_cap(self):
+        """坑卡防膨胀：入库后活跃坑卡超过软上限，返回值与命令行都提醒。"""
+        self.seed_inbox()
+        for i in range(PITFALL_CAP):
+            add_card(self.ws, kind="pitfall", title=f"坑卡{i}", body="## 现象\n\nx\n")
+        out = pkg.adopt_candidate(self.ws, "cand-001", kind="pitfall")
+        self.assertIn(f"超过建议上限 {PITFALL_CAP}", out["pitfallWarning"])
+        self.assertIn(f"生效坑卡 {PITFALL_CAP + 1} 条", out["pitfallWarning"])
+
+        text = self.ok("inbox", "adopt", "cand-002", "--kind", "pitfall")
+        self.assertIn("[LWK 提醒]", text)
+        self.assertIn(f"超过建议上限 {PITFALL_CAP}", text)
+
+        # decision 卡不参与坑卡计数，也不带提醒
+        with (self.ws / ".lwk" / "inbox.jsonl").open("a", encoding="utf-8") as f:
+            f.write(
+                json.dumps(
+                    {"cid": "cand-003", "fingerprint": "manual", "pkg": PKG, "status": "pending", "text": "一个决定"},
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+        out = pkg.adopt_candidate(self.ws, "cand-003", kind="decision")
+        self.assertEqual(out["pitfallWarning"], "")
+
     def test_inbox_adopt_respects_duplicate_check(self):
         self.seed_inbox()
         add_card(self.ws, kind="pitfall", title="候选一：Windows 上杀毒占用新文件", body="## 现象\n\n已有一张一样的卡\n")
@@ -526,6 +676,8 @@ class PkgTests(unittest.TestCase):
         self.assertEqual(rep["pkgs"]["counts"]["checked"], 1)
         self.assertEqual(rep["inbox"]["pending"], 2)
         self.assertEqual(rep["memory"]["counts"]["protocol"], 1)
+        self.assertEqual(rep["workflowMode"], "production", "看板带工作模式；旧配置回退 production")
+        self.assertIn("工作模式：production", self.ok("status"))
         self.ok("status")
         out = self.ok("status", "--json")
         data = json.loads(out)

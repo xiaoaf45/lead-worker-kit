@@ -26,6 +26,7 @@ KINDS = {"protocol": "常驻协议", "pitfall": "坑卡", "decision": "决策"}
 PREFIX = {"protocol": "PRO", "pitfall": "PIT", "decision": "DEC"}
 STATUSES = {"active": "生效", "superseded": "已取代", "retired": "已退役"}
 PROTOCOL_CAP = 12  # 常驻协议每次对齐都要读完，条数必须有上限
+PITFALL_CAP = 15  # 生效坑卡的软上限：超过只提醒，不阻断；坑卡只收跨任务复发的共性坑
 
 # 整理的阈值
 STALE_DAYS = 60  # 坑卡生效了这么多天，且最近这么多天没被召回命中，就该复核
@@ -483,6 +484,16 @@ def validate(cards: Sequence[Card]) -> List[Problem]:
     if n > PROTOCOL_CAP:
         problems.append(
             Problem("warn", "-", f"常驻协议 {n} 条，超过上限 {PROTOCOL_CAP}：每次对齐都要读完，合并或降为坑卡")
+        )
+    pit_n = sum(1 for c in own if c.kind == "pitfall" and c.status == "active")
+    if pit_n > PITFALL_CAP:
+        problems.append(
+            Problem(
+                "warn",
+                "-",
+                f"生效坑卡 {pit_n} 条，超过建议上限 {PITFALL_CAP}：运行 lwk memory review 合并、退役或转硬检查"
+                "（单次代码细节 Bug 勿直接升格为长期坑卡）",
+            )
         )
     return problems
 

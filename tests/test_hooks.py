@@ -316,6 +316,26 @@ class SessionStartTests(HookTestBase):
         d = hooks.evaluate_hook(self.ws, self.ev("session-start"))
         self.assertIn("还没有常驻协议", d.inject_text)
 
+    def test_prototype_mode_is_injected(self):
+        cfg = json.loads((self.ws / ".lwk" / "config.json").read_text(encoding="utf-8"))
+        cfg["workflowMode"] = "prototype"
+        self.write(".lwk/config.json", json.dumps(cfg, ensure_ascii=False))
+        d = hooks.evaluate_hook(self.ws, self.ev("session-start"))
+        self.assertTrue(d.allow)
+        self.assertIn("当前工作模式：prototype", d.inject_text)
+        self.assertIn("常驻协议与外部只读红线仍生效", d.inject_text)
+
+    def test_production_and_legacy_config_do_not_inject_mode_hint(self):
+        """production 与没写 workflowMode 的旧配置保持原样：不追加模式提示行。"""
+        cfg = json.loads((self.ws / ".lwk" / "config.json").read_text(encoding="utf-8"))
+        cfg["workflowMode"] = "production"
+        self.write(".lwk/config.json", json.dumps(cfg, ensure_ascii=False))
+        self.assertNotIn("当前工作模式", hooks.evaluate_hook(self.ws, self.ev("session-start")).inject_text)
+
+        cfg.pop("workflowMode")
+        self.write(".lwk/config.json", json.dumps(cfg, ensure_ascii=False))
+        self.assertNotIn("当前工作模式", hooks.evaluate_hook(self.ws, self.ev("session-start")).inject_text)
+
 
 class EndToEndTests(HookTestBase):
     """从宿主的 stdin JSON 进、到宿主的 stdout JSON 出，整条链路走通。"""

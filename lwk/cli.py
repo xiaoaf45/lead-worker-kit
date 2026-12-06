@@ -15,8 +15,17 @@ from .adapters import detect_harnesses, get_adapter, list_adapters
 from .install import doctor_workspace, init_workspace, load_config, sync_workspace, update_config
 from .hooks import run_hook
 from .memory import HARDEN_DAYS, KINDS, STALE_DAYS, STATUSES
-from .pkg import PKG_STATUSES, REVIEW_MODES, TIERS
-from .policy import DEFAULT_KIT_NAME, DEFAULT_KIT_REF, DEFAULT_PROFILE, KNOWN_PROFILES, harnesses as effective_harnesses, hooks_enabled
+from .pkg import DEFECT_SEVERITIES, PKG_STATUSES, REVIEW_MODES, TIERS
+from .policy import (
+    DEFAULT_KIT_NAME,
+    DEFAULT_KIT_REF,
+    DEFAULT_PROFILE,
+    KNOWN_PROFILES,
+    WORKFLOW_MODES,
+    harnesses as effective_harnesses,
+    hooks_enabled,
+    workflow_mode,
+)
 from .render import workspace_context
 
 
@@ -53,10 +62,19 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--kit-url", help="工作区里还没有套件子模块时，用它添加子模块")
     i.add_argument("--kit-ref", default=DEFAULT_KIT_REF, help="套件分支或标签")
     i.add_argument("--kit-name", default=None, help=f"套件子模块目录名（默认 {DEFAULT_KIT_NAME}）")
+    i.add_argument(
+        "--workflow-mode",
+        dest="workflow_mode",
+        default=None,
+        choices=WORKFLOW_MODES,
+        help="工作模式：prototype 原型探索、production 严审交付（缺省 production）",
+    )
 
     sub.add_parser("sync", help="按当前套件版本刷新受管文件与技能链接（幂等）", parents=[common])
     sub.add_parser("doctor", help="自检：套件子模块、技能链接、受管文件、入库口径与记忆卡", parents=[common])
     sub.add_parser("version", help="输出版本", parents=[common])
+    mode = sub.add_parser("mode", help="查看或切换工作模式：prototype 原型探索、production 严审交付", parents=[common])
+    mode.add_argument("mode", nargs="?", choices=WORKFLOW_MODES, default=None, help="要切换到的模式；不给则显示当前模式")
 
     ad = sub.add_parser("adapter", help="宿主适配器：列出、查看、启用、停用", parents=[common])
     adsub = ad.add_subparsers(dest="adapter_cmd", required=True)
@@ -87,6 +105,13 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--query", nargs="*", default=[], help="按关键词召回记忆")
     pc.add_argument("--executor", default="", help="声明的实际执行者（复核包创建时必填）")
     pc.add_argument("--review-mode", dest="review_mode", default=None, choices=REVIEW_MODES, help="复核包的盲审声明（复核包创建时必填）")
+    pc.add_argument(
+        "--max-rejects",
+        dest="max_rejects",
+        type=int,
+        default=None,
+        help="最大允许退修轮数（0 表示不限；缺省按工作模式取默认上限）",
+    )
     pgsub.add_parser("list", help="列出任务包", parents=[common]).add_argument("--status", choices=sorted(PKG_STATUSES))
     pshow = pgsub.add_parser("show", help="看一个包的元数据与派发卡", parents=[common])
     pshow.add_argument("pkg_id")
@@ -98,9 +123,11 @@ def build_parser() -> argparse.ArgumentParser:
     pchk.add_argument("--receipt", default="", help="用另一份回执文件核查（缺省用包目录里的 receipt.md）")
     pacc = pgsub.add_parser("accept", help="收件（只允许自检通过后的包）", parents=[common])
     pacc.add_argument("pkg_id")
-    prj = pgsub.add_parser("reject", help="退修：写明退修点，状态回 dispatched", parents=[common])
+    prj = pgsub.add_parser("reject", help="退修：仅 P0 缺陷允许，写明退修点，状态回 dispatched", parents=[common])
     prj.add_argument("pkg_id")
     prj.add_argument("--reason", required=True)
+    prj.add_argument("--severity", choices=DEFECT_SEVERITIES, default="P0", help="缺陷等级：仅 P0 允许退修（P1/P2 需 --force）")
+    prj.add_argument("--force", action="store_true", help="强制退修：放行 P1/P2，或在挂起待裁定（escalated）后强行重派")
     pab = pgsub.add_parser("abandon", help="放弃一个包", parents=[common])
     pab.add_argument("pkg_id")
     pab.add_argument("--reason", required=True)
@@ -427,6 +454,7 @@ def _run_pkg(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
             query=tuple(args.query),
             executor=args.executor,
             review_mode=args.review_mode or "",
+            max_rejects=args.max_rejects,
         )
         if as_json:
             _emit(meta, True)
@@ -487,8 +515,20 @@ def _run_pkg(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
         return 0
 
     if cmd == "reject":
-        out = pkg_mod.reject_pkg(ws, args.pkg_id, args.reason)
-        _emit(f"已退修 {out['id']}（回 dispatched）：{out['reason']}", as_json)
+        out = pkg_mod.reject_pkg(ws, args.pkg_id, args.reason, severity=args.severity, force=args.force)
+        if as_json:
+            _emit(out, True)
+        elif out.get("escalated"):
+            print(
+                f"包 {out['id']} 退修达第 {out['rejectCount']} 轮（超过上限 {out['maxRejectRounds']} 轮），"
+                "已触发熔断挂起（escalated），请交有权人拍板"
+                f"（可用 abandon / supersede 收尾，或 reject --force 强行重派）：{out['reason']}"
+            )
+        else:
+            print(
+                f"已退修 {out['id']}（回 dispatched，{out['severity']} 第 "
+                f"{out['rejectCount']}/{out['maxRejectRounds'] or '∞'} 轮）：{out['reason']}"
+            )
         return 0
 
     if cmd == "abandon":
@@ -523,7 +563,12 @@ def _run_inbox(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
         return 0
     if cmd == "adopt":
         out = pkg_mod.adopt_candidate(ws, args.candidate_id, kind=args.kind, force=args.force)
-        _emit(f"已入库 {out['card']}（{args.kind}）：{out['title']}", as_json)
+        if as_json:
+            _emit(out, True)
+        else:
+            print(f"已入库 {out['card']}（{args.kind}）：{out['title']}")
+            if out.get("pitfallWarning"):
+                print(f"[LWK 提醒] {out['pitfallWarning']}")
         return 0
     if cmd == "dismiss":
         out = pkg_mod.dismiss_candidate(ws, args.candidate_id, args.reason)
@@ -565,6 +610,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 kit_name=args.kit_name,
                 harnesses_list=harness_list,
                 enable_hooks=args.enable_hooks,
+                workflow_mode_val=args.workflow_mode,
             )
             if as_json:
                 _emit(res, True)
@@ -588,6 +634,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.cmd == "adapter":
             return _run_adapter(args, ws, as_json)
 
+        if args.cmd == "mode":
+            cfg = load_config(ws)
+            if args.mode is None:
+                out = {"workspace": norm_posix(ws), "workflowMode": workflow_mode(cfg)}
+                if as_json:
+                    _emit(out, True)
+                else:
+                    print(f"工作模式：{out['workflowMode']}")
+                return 0
+            cfg = update_config(ws, workflow_mode_val=args.mode)
+            out = {"workspace": norm_posix(ws), "workflowMode": workflow_mode(cfg)}
+            if as_json:
+                _emit(out, True)
+            else:
+                print(f"已切换工作模式：{out['workflowMode']}")
+                print(f"下一步：运行 {workspace_context(cfg)['cli']} sync 刷新受管文件")
+            return 0
+
         if args.cmd == "pkg":
             return _run_pkg(args, ws, as_json)
 
@@ -602,6 +666,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 counts = rep["pkgs"]["counts"]
                 parts = "、".join(f"{label} {n}" for s, n in counts.items() if (label := PKG_STATUSES[s]) and n)
                 print(f"工作区：{rep['workspace']}")
+                print(f"工作模式：{rep['workflowMode']}")
                 print(f"派单包：共 {rep['pkgs']['total']}" + (f"（{parts}）" if parts else ""))
                 print(f"活跃包：{rep['activePkg'] or '（无）'}")
                 print(f"候选池：待裁定 {rep['inbox']['pending']}，已入库 {rep['inbox']['adopted']}，已不采纳 {rep['inbox']['dismissed']}（共 {rep['inbox']['total']}）")

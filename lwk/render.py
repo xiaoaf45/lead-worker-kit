@@ -12,7 +12,7 @@ from string import Template
 from typing import Any, Dict
 
 from . import assets_root
-from .policy import gitignore_managed_body, install_mode
+from .policy import gitignore_managed_body, install_mode, workflow_mode
 
 AGENTS_SECTION = "agents_lwk_section.md"
 CLAUDE_MD = "claude.md"
@@ -51,6 +51,7 @@ def workspace_context(cfg: Dict[str, Any]) -> Dict[str, str]:
         "kit_where": where,
         "cli": cli,
         "cli_note": cli_note,
+        "workflow_mode": workflow_mode(cfg),
         "date": date.today().isoformat(),
     }
 

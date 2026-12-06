@@ -21,6 +21,11 @@ DEFAULT_PROFILE = "generic"  # workspace 的旧别名，见下面的 PROFILE_ALI
 INSTALL_MODES = ("submodule", "global")  # 套件的安装方式：作为工作区的子模块，或全局安装的 lwk 命令
 DEFAULT_HARNESSES = ("claude-code", "generic")  # 旧配置没写 harnesses 时的兼容默认：保持生成 CLAUDE.md 与技能链接
 
+# 工作模式：prototype 是原型探索（单会话快速迭代，按需建包），production 是严审交付（缺省）。
+# 只影响提示与退修轮数等软约束；常驻协议与外部只读红线在两种模式下都生效。
+WORKFLOW_MODES = ("prototype", "production")
+DEFAULT_WORKFLOW_MODE = "production"
+
 # 工作区仓库必须入库的 LWK 相关文件（相对工作区根）。必备清单按 profile 与宿主动态算，见 required_assets。
 REQUIRED_ASSETS = (
     "AGENTS.md",
@@ -188,6 +193,15 @@ def harnesses(cfg: Dict[str, Any]) -> List[str]:
 def hooks_enabled(cfg: Dict[str, Any]) -> bool:
     """是否生成宿主 hook 配置。旧配置没写时按 false：只有显式启用才往工作区装 hook。"""
     return bool(cfg.get("hooksEnabled"))
+
+
+def workflow_mode(cfg: Dict[str, Any]) -> str:
+    """工作模式：prototype（原型探索）或 production（严审交付，缺省）。
+
+    配置写了 workflowMode 且是已知值就用它；没写、写错或旧配置都回退 production，保持原有行为。
+    """
+    value = cfg.get("workflowMode")
+    return value if value in WORKFLOW_MODES else DEFAULT_WORKFLOW_MODE
 
 
 def required_assets(cfg: Dict[str, Any]) -> Tuple[str, ...]:

@@ -47,6 +47,8 @@ from .policy import (
     profile_spec,
     required_assets,
     runtime_violation,
+    workflow_mode,
+    WORKFLOW_MODES,
 )
 from .render import SKILL, managed_blocks, render, workspace_context
 
@@ -229,13 +231,23 @@ def _write_config(ws: Path, *, name: str, profile: str, kit_name: str, kit_ref: 
     return load_config(ws)
 
 
-def update_config(ws: Path, *, harness_list: Optional[List[str]] = None, hooks_on: Optional[bool] = None) -> Dict[str, Any]:
-    """改工作区配置里的扩展字段（harnesses、hooksEnabled），其余键原样保留。"""
+def update_config(
+    ws: Path,
+    *,
+    harness_list: Optional[List[str]] = None,
+    hooks_on: Optional[bool] = None,
+    workflow_mode_val: Optional[str] = None,
+) -> Dict[str, Any]:
+    """改工作区配置里的扩展字段（harnesses、hooksEnabled、workflowMode），其余键原样保留。"""
     cfg = load_config(ws)
+    if workflow_mode_val is not None and workflow_mode_val not in WORKFLOW_MODES:
+        raise ValueError(f"未知的工作模式 {workflow_mode_val!r}，可用：{'、'.join(WORKFLOW_MODES)}")
     if harness_list is not None:
         cfg["harnesses"] = list(harness_list)
     if hooks_on is not None:
         cfg["hooksEnabled"] = bool(hooks_on)
+    if workflow_mode_val is not None:
+        cfg["workflowMode"] = workflow_mode_val
     write_text(config_path(ws), json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
     return cfg
 
@@ -355,6 +367,7 @@ def init_workspace(
     kit_name: Optional[str] = None,
     harnesses_list: Optional[List[str]] = None,
     enable_hooks: bool = False,
+    workflow_mode_val: Optional[str] = None,
     use_git: bool = True,
 ) -> Dict[str, Any]:
     """建工作区：git init、挂套件子模块（submodule 方式）、写配置，然后 sync。可重复运行。
@@ -388,8 +401,13 @@ def init_workspace(
 
     config_created = not config_path(ws).exists()
     _write_config(ws, name=name, profile=profile, kit_name=kit_name, kit_ref=kit_ref, mode=mode)
-    if harnesses_list or enable_hooks:
-        update_config(ws, harness_list=harnesses_list or None, hooks_on=True if enable_hooks else None)
+    if harnesses_list or enable_hooks or workflow_mode_val is not None:
+        update_config(
+            ws,
+            harness_list=harnesses_list or None,
+            hooks_on=True if enable_hooks else None,
+            workflow_mode_val=workflow_mode_val,
+        )
     result = sync_workspace(ws)
     return {
         "workspace": norm_posix(ws),
@@ -448,7 +466,11 @@ def doctor_workspace(ws: Path) -> Dict[str, Any]:
         add("config", "fail", str(exc))
         return _report(ws, checks)
     profile = profile_of(cfg)
-    add("config", "ok", f"工作区 {cfg.get('workspace') or '-'}，目录骨架 {profile}，安装方式 {install_mode(cfg)}")
+    add(
+        "config",
+        "ok",
+        f"工作区 {cfg.get('workspace') or '-'}，目录骨架 {profile}，安装方式 {install_mode(cfg)}，模式 {workflow_mode(cfg)}",
+    )
 
     kit = cfg.get("kit") or {}
     kit_dir = kit.get("submodule") or DEFAULT_KIT_NAME

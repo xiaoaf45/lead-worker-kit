@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from typing import Dict
@@ -19,6 +19,7 @@ KIT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT_ROOT))
 
 import lwk.install as install  # noqa: E402
+import lwk.memory as mem  # noqa: E402
 from lwk import cli  # noqa: E402
 from lwk.install import doctor_workspace, init_workspace, sync_workspace  # noqa: E402
 from lwk.render import workspace_context  # noqa: E402
@@ -136,10 +137,16 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn(f"{cli_prefix} memory recall --stage", agents, "托管段写明对齐时先召回")
         self.assertIn(f"{cli_prefix} memory add", agents, "托管段写明做出决定或踩坑当场写卡")
         self.assertIn(f"{cli_prefix} memory review", agents, "托管段写明阶段停靠时整理")
+        self.assertIn("工作模式与退修", agents, "托管段写明工作模式与退修分级")
+        self.assertIn(f"{cli_prefix} mode", agents, "托管段指向 lwk mode")
 
         skill = (self.ws / SKILL_REL).read_text(encoding="utf-8")
         self.assertIn("## 2 Lead：派单", skill)
         self.assertIn("## 3 Worker：执行与交件", skill)
+        self.assertIn("prototype", skill, "技能写明 prototype／production 两种模式")
+        self.assertIn("仅 P0", skill, "技能写明仅 P0 允许退修")
+        self.assertIn("escalated", skill, "技能写明退修超限挂起")
+        self.assertIn(f"{mem.PITFALL_CAP}", skill, "技能写明坑卡建议上限")
         self.assertNotIn("安装与同步", skill, "技能只讲派单与执行；安装与同步在 README 与 AGENTS.md")
 
         rendered = "".join((self.ws / f).read_text(encoding="utf-8") for f in MANAGED_FILES if f.endswith((".md", ".json")))
@@ -159,6 +166,57 @@ class WorkspaceTests(unittest.TestCase):
             os.path.normcase(os.path.realpath(self.ws / ".agents" / "skills")),
         )
         self.assertFalse(any(f.startswith(".claude/skills") for f in self.tracked()), "链接不应被跟踪")
+
+    def test_workflow_mode_default_view_and_switch(self):
+        """lwk mode：缺省 production；切换写入配置、doctor 显示；非法值在配置层与命令行都被拒。"""
+        from lwk.policy import workflow_mode
+
+        self.assertEqual(workflow_mode(self.load_ws_config()), "production", "旧配置没写 workflowMode 时回退 production")
+        self.assertIn("模式 production", self.check("config")["detail"], "doctor 的 config 检查带工作模式")
+
+        code, out = run_cli("--workspace", str(self.ws), "mode")
+        self.assertEqual(code, 0, out)
+        self.assertIn("工作模式：production", out)
+
+        code, out = run_cli("--workspace", str(self.ws), "mode", "prototype")
+        self.assertEqual(code, 0, out)
+        self.assertIn("已切换工作模式：prototype", out)
+        self.assertIn("sync", out, "切换后提示刷新受管文件")
+        self.assertEqual(self.load_ws_config()["workflowMode"], "prototype")
+        self.assertIn("模式 prototype", self.check("config")["detail"])
+        self.assertEqual(sync_workspace(self.ws).changed, [], "切换模式不改受管内容，再次 sync 仍幂等")
+
+        code, out = run_cli("--workspace", str(self.ws), "mode", "--json")
+        self.assertEqual(code, 0, out)
+        data = json.loads(out)
+        self.assertEqual(data["workflowMode"], "prototype")
+        self.assertEqual(data["workspace"], str(self.ws).replace("\\", "/"))
+
+        code, out = run_cli("--workspace", str(self.ws), "mode", "production", "--json")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)["workflowMode"], "production")
+
+        with self.assertRaises(ValueError):
+            install.update_config(self.ws, workflow_mode_val="yolo")
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as ctx:
+            run_cli("--workspace", str(self.ws), "mode", "yolo")
+        self.assertEqual(ctx.exception.code, 2, "非法模式在参数解析阶段被拒")
+
+    def test_init_with_workflow_mode(self):
+        ws2 = self.base / "原型工作区"
+        code, out = run_cli("init", "--target", str(ws2), "--kit-url", str(self.kit), "--workflow-mode", "prototype")
+        self.assertEqual(code, 0, out)
+        cfg = json.loads((ws2 / ".lwk" / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["workflowMode"], "prototype")
+        detail = next(c for c in doctor_workspace(ws2)["checks"] if c["name"] == "config")["detail"]
+        self.assertIn("模式 prototype", detail)
+
+        # 不传时不写字段：旧测试与旧工作区的默认配置保持原样
+        ws3 = self.base / "默认工作区"
+        code, out = run_cli("init", "--target", str(ws3), "--kit-url", str(self.kit))
+        self.assertEqual(code, 0, out)
+        cfg = json.loads((ws3 / ".lwk" / "config.json").read_text(encoding="utf-8"))
+        self.assertNotIn("workflowMode", cfg)
 
     def test_sync_is_idempotent(self):
         before = self.snapshot()

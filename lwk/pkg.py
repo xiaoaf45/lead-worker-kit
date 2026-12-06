@@ -26,20 +26,26 @@ from .hooks import (
     normalize_target,
     read_pkg_meta,
 )
-from .memory import add_card, load_cards, recall
+from .memory import PITFALL_CAP, add_card, load_cards, recall
 from .render import workspace_context
-from .policy import runtime_violation
+from .policy import runtime_violation, workflow_mode
+from .install import load_config
 
 PKG_STATUSES = {
     "dispatched": "已派发",
     "checked": "自检通过",
     "accepted": "已收件",
     "rejected": "已退修",
+    "escalated": "已挂起待裁定",
     "superseded": "已取代",
     "abandoned": "已放弃",
 }
 TIERS = ("S", "M", "L")
 REVIEW_MODES = ("cross_engine", "same_host_isolated")
+# 盲审缺陷分级：只有 P0（主流程阻断／数据损坏／红线违规）允许触发退修。
+DEFECT_SEVERITIES = ("P0", "P1", "P2")
+# 退修次数熔断的默认上限：prototype 单轮，production 两轮；0 表示不限。
+DEFAULT_MAX_REJECT_ROUNDS = {"prototype": 1, "production": 2}
 PKG_ID_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,31}")
 RECORDS_DIR = ".lwk/records"
 INBOX_FILE = ".lwk/inbox.jsonl"
@@ -59,6 +65,27 @@ RECEIPT_SECTIONS = (
 
 class PkgError(ValueError):
     """包不存在、状态不允许或内容不合规。"""
+
+
+def _workspace_cfg(ws: Path) -> Dict[str, Any]:
+    """读工作区配置；读不出时按空配置处理（工作模式回退 production、退修上限取默认）。"""
+    try:
+        return load_config(ws)
+    except (OSError, ValueError):
+        return {}
+
+
+def _default_max_rejects(cfg: Dict[str, Any]) -> int:
+    return int(DEFAULT_MAX_REJECT_ROUNDS[workflow_mode(cfg)])
+
+
+def _max_rounds_from_meta(meta: Dict[str, Any], cfg: Dict[str, Any]) -> int:
+    """包上记的退修上限；旧包没记（或记坏了）时按当前工作模式的默认值回退。"""
+    value = meta.get("maxRejectRounds")
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return _default_max_rejects(cfg)
 
 
 # ───────────────────────── 存储与状态机 ─────────────────────────
@@ -165,6 +192,13 @@ def render_dispatch(ws: Path, meta: Dict[str, Any], cards: List[Any], ctx: Dict[
         f"- **写入范围**：{globs}；范围外一律不动，回执与包目录内的文件除外",
         f"- **执行入口**：{meta.get('role')} 角色；规程见 `.agents/skills/lwk-dispatch`",
         "- **边界与禁止项**：不越界；不可逆动作先请示；不替有权人拍板；发现要改范围外文件才能完成时停下，在回执写明并申请",
+    ]
+    if meta.get("role") == "challenger":
+        lines.append(
+            "- **复核分级与熔断**：缺陷按 P0（主流程阻断／红线违规）／P1（重要建议）／P2（边缘改进）分级，"
+            "仅 P0 触发退修；超过最大退修轮数自动挂起（escalated）待有权人拍板"
+        )
+    lines += [
         f"- **注入的记忆**：{'、'.join(meta.get('injectedMemoryIds') or []) or '（无）'}——逐条落实到文件位置、校验或写明不适用，不做“已阅读”",
         f"- **回执要求**：填 `{RECORDS_DIR}/{meta['id']}/{RECEIPT_NAME}` 的六个小节；收工前运行 `{ctx['cli']} pkg check {meta['id']}`",
         "",
@@ -209,9 +243,12 @@ def create_pkg(
     query: Tuple[str, ...] = (),
     executor: str = "",
     review_mode: str = "",
+    max_rejects: Optional[int] = None,
 ) -> Dict[str, Any]:
     from .render import workspace_context
 
+    if max_rejects is not None and max_rejects < 0:
+        raise PkgError("最大退修轮数不能为负数：0 表示不限轮数，缺省按工作模式取默认上限")
     if not PKG_ID_RE.fullmatch(pkg_id):
         raise PkgError(f"包编号 {pkg_id!r} 不合规（字母开头，2–32 位字母、数字、- 或 _）")
     if tier not in TIERS:
@@ -238,6 +275,13 @@ def create_pkg(
 
     cfg_path = ws / ".lwk" / "config.json"
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    cfg_limit = cfg.get("maxRejectRounds")
+    if max_rejects is not None:
+        max_rounds = int(max_rejects)
+    elif isinstance(cfg_limit, int) and not isinstance(cfg_limit, bool) and cfg_limit >= 0:
+        max_rounds = int(cfg_limit)
+    else:
+        max_rounds = _default_max_rejects(cfg)
     ctx = workspace_context(cfg)
     cards, _ = load_cards(ws, strict=False)
     recalled = recall(ws, stage=stage, query=query, role=role or None, record=False)
@@ -255,6 +299,8 @@ def create_pkg(
         "injectedMemoryIds": injected,
         "executor": executor.strip(),
         "reviewMode": review_mode,
+        "rejectCount": 0,
+        "maxRejectRounds": int(max_rounds),
         "created": now_iso(),
         "updated": "",
         "history": [],
@@ -585,19 +631,64 @@ def accept_pkg(ws: Path, pkg_id: str) -> Dict[str, Any]:
     return {"id": pkg_id, "status": "accepted", "activeCleared": cleared}
 
 
-def reject_pkg(ws: Path, pkg_id: str, reason: str) -> Dict[str, Any]:
+def reject_pkg(ws: Path, pkg_id: str, reason: str, *, severity: str = "P0", force: bool = False) -> Dict[str, Any]:
+    """退修：仅 P0 缺陷允许触发；超过最大退修轮数时熔断挂起（escalated）。"""
     meta = load_meta(ws, pkg_id)
-    require_status(meta, ("checked", "dispatched", "rejected"), "reject")
+    require_status(meta, ("checked", "dispatched", "rejected", "escalated"), "reject")
+    if meta.get("status") == "escalated" and not force:
+        raise PkgError(
+            f"包 {pkg_id} 已挂起待裁定（escalated）：仅 --force 可强行重派，"
+            "或改用 lwk pkg abandon / lwk pkg supersede 收尾"
+        )
+    # 盲审缺陷分级：先拦不合规的等级，再拦非 P0 的退修（P1/P2 记进回执与待办后放行收件）。
+    if severity not in DEFECT_SEVERITIES:
+        raise PkgError(f"缺陷等级 {severity!r} 不合规，可用：{'、'.join(DEFECT_SEVERITIES)}")
+    if severity != "P0" and not force:
+        raise PkgError(
+            "仅 P0（主流程阻断／数据损坏／红线违规）允许触发退修；"
+            "P1/P2 建议或边缘缺陷请记录到回执与待办后放行收件（如确需强制退修请加 --force）"
+        )
     if not reason.strip():
         raise PkgError("退修要写明退修点：--reason")
+    reject_count = int(meta.get("rejectCount") or 0) + 1
+    meta["rejectCount"] = reject_count
+    cfg = _workspace_cfg(ws)
+    max_rounds = _max_rounds_from_meta(meta, cfg)
+    if max_rounds > 0 and reject_count > max_rounds and not force:
+        meta["status"] = "escalated"
+        clear_active_if(ws, pkg_id)
+        save_meta(
+            ws,
+            pkg_id,
+            meta,
+            f"escalated（退修第 {reject_count} 次，超过上限 {max_rounds} 轮，挂起待有权人拍板）：{reason.strip()}",
+        )
+        return {
+            "id": pkg_id,
+            "status": "escalated",
+            "escalated": True,
+            "rejectCount": reject_count,
+            "maxRejectRounds": max_rounds,
+            "severity": severity,
+            "reason": reason.strip(),
+        }
     meta["status"] = "dispatched"
-    save_meta(ws, pkg_id, meta, f"reject：{reason.strip()}")
-    return {"id": pkg_id, "status": "dispatched", "reason": reason.strip()}
+    tag = f"reject[{severity}]（第 {reject_count} 轮" + ("，force" if force else "") + "）"
+    save_meta(ws, pkg_id, meta, f"{tag}：{reason.strip()}")
+    return {
+        "id": pkg_id,
+        "status": "dispatched",
+        "escalated": False,
+        "rejectCount": reject_count,
+        "maxRejectRounds": max_rounds,
+        "severity": severity,
+        "reason": reason.strip(),
+    }
 
 
 def abandon_pkg(ws: Path, pkg_id: str, reason: str) -> Dict[str, Any]:
     meta = load_meta(ws, pkg_id)
-    require_status(meta, ("dispatched", "rejected", "checked", "superseded"), "abandon")
+    require_status(meta, ("dispatched", "rejected", "checked", "escalated", "superseded"), "abandon")
     if not reason.strip():
         raise PkgError("放弃要写明原因：--reason")
     meta["status"] = "abandoned"
@@ -609,7 +700,7 @@ def abandon_pkg(ws: Path, pkg_id: str, reason: str) -> Dict[str, Any]:
 def supersede_pkg(ws: Path, old_id: str, new_id: str) -> Dict[str, Any]:
     new_meta = load_meta(ws, new_id)
     meta = load_meta(ws, old_id)
-    require_status(meta, ("dispatched", "rejected", "checked", "abandoned"), "supersede")
+    require_status(meta, ("dispatched", "rejected", "checked", "escalated", "abandoned"), "supersede")
     meta["status"] = "superseded"
     save_meta(ws, old_id, meta, f"supersede：被 {new_id} 取代")
     save_meta(ws, new_id, new_meta, f"取代 {old_id}")
@@ -637,7 +728,16 @@ def adopt_candidate(ws: Path, cid: str, *, kind: str = "pitfall", force: bool = 
         force=force,
     )
     _set_candidate(ws, cid, "adopted", f"入库 {card.id}")
-    return {"cid": cid, "card": card.id, "title": card.title}
+    warning = ""
+    if kind == "pitfall":
+        cards, _ = load_cards(ws, strict=False, origin="project")
+        pit_n = sum(1 for c in cards if c.kind == "pitfall" and c.status == "active")
+        if pit_n > PITFALL_CAP:
+            warning = (
+                f"生效坑卡 {pit_n} 条，超过建议上限 {PITFALL_CAP}："
+                "运行 lwk memory review 合并、退役或转硬检查"
+            )
+    return {"cid": cid, "card": card.id, "title": card.title, "pitfallWarning": warning}
 
 
 def dismiss_candidate(ws: Path, cid: str, reason: str) -> Dict[str, Any]:
@@ -689,6 +789,7 @@ def status_summary(ws: Path) -> Dict[str, Any]:
     mem_rep = memory_review(ws)
     return {
         "workspace": norm_posix(ws),
+        "workflowMode": workflow_mode(_workspace_cfg(ws)),
         "pkgs": {"total": len(pkgs), "counts": counts},
         "activePkg": active_pkg_id(ws),
         "inbox": {
