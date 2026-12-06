@@ -14,7 +14,7 @@ LWK 是给“一个 Lead 带多个 worker 干活”的 git 工作区用的套件
 | 4 补约束 | 输入限在工作区内、写入保护名单、异构执行器按宿主目标核验、未声明写入检测 | 主体已接入（`pkg create` 校验输入在工作区内，写入白名单由 hook 与 `pkg check` 把关；异构执行器按宿主目标核验待做） |
 | 5 迁移 | 把 v1 工作区迁到 v2 | 未开始 |
 
-**现在能用的**：`init`、`sync`、`doctor`、`version`，`memory` 命令组（见「记忆」），`pkg`／`status`／`inbox` 派单闭环（见「派单与验收」），`adapter`／`hook` 多宿主接入（见「多宿主接入与 Hook」与 [docs/ADAPTER_GUIDE.md](docs/ADAPTER_GUIDE.md)），一键接入脚本，全局安装（`minimal`／`workspace` 双 profile），以及 Antigravity 插件。
+**现在能用的**：`init`、`sync`、`doctor`、`version`、`mode`（prototype 原型探索／production 严审交付），`memory` 命令组（见「记忆」），`pkg`／`status`／`inbox` 派单闭环（见「派单与验收」），`adapter`／`hook` 多宿主接入（见「多宿主接入与 Hook」与 [docs/ADAPTER_GUIDE.md](docs/ADAPTER_GUIDE.md)），一键接入脚本，全局安装（`minimal`／`workspace` 双 profile），以及 Antigravity 插件。
 
 ## 两个仓库
 
@@ -99,16 +99,17 @@ Windows 上注意三点：命令名是 `python -X utf8`，没有 `python3`；进
 
 | 命令 | 作用 |
 |---|---|
-| `init` | 初始化工作区：`git init`、挂套件子模块、写 `.lwk/config.json`，然后执行 `sync`。可重复运行 |
+| `init` | 初始化工作区：`git init`、挂套件子模块、写 `.lwk/config.json`，然后执行 `sync`。可重复运行。`--workflow-mode prototype\|production` 可在初始化时直接定工作模式 |
 | `sync` | 按当前套件版本刷新受管文件与技能链接。幂等，再次运行不改任何内容 |
 | `doctor` | 自检。失败项让命令以非零退出，提醒项不影响 |
 | `version` | 输出版本 |
+| `mode [prototype\|production]` | 查看当前工作模式，或切换工作模式（切换后运行 `sync` 刷新受管文件）。缺省 `production` |
 | `memory` | 项目记忆：`add`、`list`、`show`、`edit`、`retire`、`recall`、`review`，见「记忆」 |
 | `adapter` | 宿主适配器：`list`、`show <名>`、`enable <名>`、`disable <名>`。启用／停用后运行 `sync` |
 | `hook` | 宿主 hook 入口：`hook <宿主> <事件> [--dry-run] [--input-file <文件>]`。非 LWK 工作区一律静默放行 |
 | `pkg` | 派单与验收：`create`（冻结输入、注入记忆、生成派发卡与回执模板）、`activate`、`check`（越界／回执／记忆核销／盲审声明／候选入池五项核查）、`accept`、`reject`、`abandon`、`supersede`、`list`、`show` |
 | `inbox` | 候选池：`list`、`adopt <编号> [--kind pitfall|decision]` 当场入库、`dismiss <编号> --reason` |
-| `status` | 看板：任务包各状态计数、当前激活包、候选池待裁定数、记忆健康摘要 |
+| `status` | 看板：当前工作模式、任务包各状态计数、当前激活包、候选池待裁定数、记忆健康摘要 |
 
 `doctor` 核对六类事：
 
@@ -163,10 +164,10 @@ Hook 缺省不启用。要用时在初始化那一步加 `--enable-hooks`（已�
 
 | 步骤 | 命令 | 做什么 |
 |---|---|---|
-| 派单 | `lwk pkg create --id <编号> --tier S\|M\|L --role <角色> --goal "目标与验收判据" --allow "glob,…"` | 冻结输入文件（必须在工作区内，记路径与 SHA256）与基准提交；按阶段、关键词、角色召回记忆，写进派发卡；生成六节回执模板。可加 `--inputs`、`--stage`、`--query`。复核包（challenger）必须再给 `--executor` 与 `--review-mode` |
+| 派单 | `lwk pkg create --id <编号> --tier S\|M\|L --role <角色> --goal "目标与验收判据" --allow "glob,…"` | 冻结输入文件（必须在工作区内，记路径与 SHA256）与基准提交；按阶段、关键词、角色召回记忆，写进派发卡；生成六节回执模板。可加 `--inputs`、`--stage`、`--query`、`--max-rejects N`（退修上限，0 表示不限）。复核包（challenger）必须再给 `--executor` 与 `--review-mode` |
 | 激活 | `lwk pkg activate <编号>` | 记下当前活跃的写包；worker 会话以环境变量 `LWK_ACTIVE_PKG=<编号>` 认领，启用了 hook 的宿主据此守界 |
 | 自检 | `lwk pkg check <编号> [--receipt <另一份回执>]` | 五项核查，全过才转 `checked`；任一项不过，命令以非零退出 |
-| 收件 | `lwk pkg accept <编号>` | 只收 `checked` 的包，防重复收件，自动清掉活跃标记。退修用 `lwk pkg reject <编号> --reason "退修点"`，状态回到 `dispatched` |
+| 收件 | `lwk pkg accept <编号>` | 只收 `checked` 的包，防重复收件，自动清掉活跃标记。退修用 `lwk pkg reject <编号> --reason "退修点" --severity P0`，状态回到 `dispatched`；仅 P0 允许退修，P1／P2 记入回执与待办后放行（确需强制退修加 `--force`） |
 | 裁定 | `lwk inbox list`，然后 `lwk inbox adopt <候选编号> [--kind pitfall\|decision]` 或 `lwk inbox dismiss <候选编号> --reason "…"` | 回执带回的候选当场裁定：入库成记忆卡，或写明不采纳的理由 |
 | 看进度 | `lwk status [--json]` | 各状态的包、当前活跃包、待裁定候选数、记忆健康摘要 |
 
@@ -177,6 +178,12 @@ Hook 缺省不启用。要用时在初始化那一步加 `--enable-hooks`（已�
 3. **记忆核销**：派发时注入的每张卡，回执里都要写明落实到了哪里；只写“已阅读”不通过。
 4. **盲审声明**：复核包创建时就必须声明实际执行者与盲审方式——`cross_engine`（跨引擎异构盲审）或 `same_host_isolated`（同宿主的独立干净上下文加只读角色）；`check` 再核对一遍，防声明被手改掉。
 5. **候选入池**：回执里的候选按内容指纹去重后写进候选池。
+
+**工作模式。** `lwk mode` 查看或切换：`prototype` 原型探索，单会话快速迭代，仅在并行协作或高风险改动时按需建包；`production`（缺省）严审交付，Tier M／L 一律建包盲审。两种模式下常驻协议与外部只读红线都生效；`prototype` 的会话开始注入会提示当前处于原型模式。
+
+**盲审分级与退修熔断。** 复核缺陷按 P0（主流程阻断／数据损坏／红线违规）、P1（重要建议）、P2（边缘改进）分级，仅 P0 允许触发退修。每个包记 `rejectCount` 与 `maxRejectRounds`（`prototype` 默认 1 轮、`production` 默认 2 轮，`pkg create --max-rejects` 可改，0 表示不限）；超过上限时自动转 `escalated`（已挂起待裁定）并清除活跃包，交有权人拍板。`escalated` 的包不能直接 `check`／`accept`，可用 `abandon`、`supersede` 收尾，或 `reject --force` 强行重派。
+
+**坑卡防膨胀。** 生效坑卡建议上限 15 条（`PITFALL_CAP`）。超过时 `doctor`、`memory review` 与 `status` 的待整理提示会出现 `warn` 级提醒（不阻断提交）；`inbox adopt` 入库坑卡后若超限也会提醒。坑卡只收跨任务复发的共性坑，单次局部代码细节的 Bug 不要升格为长期坑卡。
 
 没启用 hook 的宿主，越界与回执全靠 `lwk pkg check` 把关；启用了，写文件、提交、收工三处另有硬门禁。包的收尾还有 `lwk pkg abandon <编号> --reason`（放弃）与 `lwk pkg supersede <旧编号> --by <新编号>`（被已创建的新包取代）；`lwk pkg list [--status]` 与 `lwk pkg show <编号>` 看包。
 
@@ -214,7 +221,7 @@ git commit -m "chore: 套件子模块移到 <提交号>（<摘要>）"
 | 类型 | 编号 | 放什么 |
 |---|---|---|
 | 常驻协议 | `PRO-001` | 每次对齐都要读的硬规矩。条数有上限（12 条），多了每次对齐读不完 |
-| 坑卡 | `PIT-001` | 踩过的坑：现象、原因、做法。带适用阶段与触发词 |
+| 坑卡 | `PIT-001` | 踩过的坑：现象、原因、做法。带适用阶段与触发词。只收跨任务复发的共性坑，活跃坑卡建议上限 15 条 |
 | 决策 | `DEC-001` | 定了什么、依据什么、取代了哪张 |
 
 套件自带跨项目的通用坑卡（`memory/cards/`，编号 `GPIT-001`），召回时一并参与，在工作区里只读。
@@ -258,7 +265,7 @@ updated: 2026-12-04
 
 什么时候用：开始一轮工作，先 `recall` 当前阶段；做出会影响后续工作的决定，当场 `add --kind decision`；踩了坑，当场 `add --kind pitfall`；收件带回的候选，当场入库或写明不采纳的理由，不积压。
 
-`doctor` 核对卡片：读不出、编号重复或与文件名不一致、取代关系对不上，判失败；正文还是模板、常驻协议超过上限，提醒。读不出的卡不挡 `list` 与 `recall`，会被跳过并单独报出来。
+`doctor` 核对卡片：读不出、编号重复或与文件名不一致、取代关系对不上，判失败；正文还是模板、常驻协议超过上限、活跃坑卡超过建议上限（15 条），提醒。读不出的卡不挡 `list` 与 `recall`，会被跳过并单独报出来。
 
 **怎么整理。** 目标不是卡片总数少，而是每次对齐要读的少：常驻协议、当前阶段的坑卡、相关的决策。其余的既不删也不挡路。
 
@@ -270,6 +277,7 @@ updated: 2026-12-04
 | 问题已经修进工具里，卡还占着位置 | 坑卡在三个以上的日子被召回命中，就做成 `doctor` 或收件检查；检查上线后卡片退役，`--taken-over-by` 写明由谁接管 |
 | 决策越积越多 | 只记影响后续工作的决定；新决定用 `--supersedes` 取代旧的；事项结束就退役 |
 | 常驻协议膨胀 | 上限 12 条；只放跨阶段、违反了真会出事的规矩 |
+| 坑卡膨胀 | 建议上限 15 条；只收跨任务复发的共性坑，单次局部代码细节在任务里修掉；超限按 `memory review` 合并、退役或转硬检查 |
 | 没人知道哪些卡没用上 | 带关键词的召回把命中记进 `.lwk/memory/_usage.jsonl`，同一天同一张卡只记一次 |
 | 整理没有时点 | 阶段停靠时跑 `memory review`，按清单处理 |
 
