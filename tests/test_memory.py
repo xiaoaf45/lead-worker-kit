@@ -217,6 +217,36 @@ class MemoryTests(unittest.TestCase):
         rows = mem.recall(self.ws, query=["子模块"], origin="project", include_protocols=False)
         self.assertEqual(([r["id"] for r in rows], rows[1]["reasons"]), (["PIT-001", "DEC-001"], ["标题：子模块"]))
 
+    def test_recall_without_terms_explains_every_card(self):
+        """不带关键词时，列出的每一张卡都要说明为什么在：常驻协议、适用阶段，其余按阶段与角色筛选后生效。"""
+        self.add("protocol", "改了技能当场提交", "--body", BODY)
+        self.add("pitfall", "克隆后技能链接是断的", "--stage", "S3,S4", "--keywords", "子模块, 链接", "--body", BODY)
+        self.add("pitfall", "审阅时过期数据混入", "--stage", "S5", "--keywords", "超时, 数据", "--body", BODY)
+        self.add("decision", "子模块指针只指向已推送的提交", "--body", BODY)
+
+        rows = mem.recall(self.ws, origin="project")
+        self.assertEqual([r["id"] for r in rows], ["PRO-001", "PIT-001", "PIT-002", "DEC-001"], "不带关键词：全部生效的卡")
+        for row in rows:
+            self.assertTrue(row["reasons"], f"{row['id']} 没有说明为什么被召回")
+        by_id = {r["id"]: r["reasons"] for r in rows}
+        self.assertEqual(by_id["PRO-001"], ["常驻协议"], "常驻协议的理由保持原样")
+        for card_id in ("PIT-001", "PIT-002", "DEC-001"):
+            self.assertEqual(by_id[card_id], ["未给关键词：按阶段与角色筛选后生效"], card_id)
+
+        rows = mem.recall(self.ws, stage="S3", origin="project")
+        self.assertEqual([r["id"] for r in rows], ["PRO-001", "PIT-001", "DEC-001"], "S5 的坑卡不适用当前阶段")
+        by_id = {r["id"]: r["reasons"] for r in rows}
+        self.assertEqual(by_id["PIT-001"], ["适用阶段 S3"], "带阶段的卡仍带「适用阶段 …」，不改成通用文案")
+        self.assertEqual(by_id["DEC-001"], ["未给关键词：按阶段与角色筛选后生效"], "没填阶段的卡靠筛进来，理由要写明")
+
+        for row in mem.recall(self.ws, origin="global"):
+            self.assertTrue(row["reasons"], f"通用卡 {row['id']} 也要说明为什么被召回")
+
+        rows = mem.recall(self.ws, stage="S3", query=["链接"], origin="project")
+        self.assertEqual([r["id"] for r in rows], ["PRO-001", "PIT-001"])
+        self.assertEqual(rows[0]["reasons"], ["常驻协议（必读）"], "带关键词时只因必读带上的协议，理由与原先一致")
+        self.assertEqual(rows[1]["reasons"], ["适用阶段 S3", "触发词：链接"], "带关键词时的理由与原先一致")
+
     def test_recall_includes_global_cards_and_says_why(self):
         out = self.ok("recall", "--query", "轮询")
         self.assertIn("GPIT-001  坑卡（通用）", out)

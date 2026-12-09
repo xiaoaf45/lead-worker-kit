@@ -546,6 +546,7 @@ def recall(
     """召回：先按阶段与角色筛，再按触发词、标题、正文匹配。没有给词时列出阶段内全部生效的卡。
 
     返回的每一项带 reasons，说明这张卡为什么被召回：Lead 要能判断该不该把它注入派发卡。
+    不带关键词时，筛进来的卡都有理由：常驻协议、适用阶段，其余是「未给关键词：按阶段与角色筛选后生效」。
 
     带关键词时，生效中的常驻协议（protocol）必被带上并排在最前：它们是每次对齐都要读的规矩，
     不因为没命中关键词被过滤，也不因为条数上限被挤掉。只因“必读”带上的协议不算关键词命中。
@@ -587,6 +588,9 @@ def recall(
             continue
         if mandatory:
             reasons.append("常驻协议（必读）")
+        if not terms and not reasons:
+            # 不带关键词时列的是筛选后的全部生效卡，没命中过什么，也要说清它为什么在。
+            reasons.append("未给关键词：按阶段与角色筛选后生效")
         (protocols if mandatory else hits).append((score, c, reasons))
 
     protocols.sort(key=lambda h: (-h[0], *rank(h[1])))
