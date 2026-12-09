@@ -617,6 +617,20 @@ class PkgTests(unittest.TestCase):
         git_in(self.ws, "add", "-A")
         git_in(self.ws, "commit", "-q", "-m", "pkg-t1 收件存档")  # 包文件入库后不再算后续包的改动
 
+    def test_inbox_list_empty_hint_follows_status_filter(self):
+        """空候选池的空结果提示按 --status 给：默认与 pending 说待裁定，adopted／dismissed 各说各的。"""
+        for args, expected in (
+            ((), "候选池没有待裁定的条目"),
+            (("--status", "pending"), "候选池没有待裁定的条目"),
+            (("--status", "adopted"), "候选池没有已入库的条目"),
+            (("--status", "dismissed"), "候选池没有已不采纳的条目"),
+        ):
+            self.assertIn(expected, self.ok("inbox", "list", *args))
+        for status in ("adopted", "dismissed"):
+            text = self.ok("inbox", "list", "--status", status)
+            self.assertNotIn("待裁定", text, f"{status} 的空结果提示不再套用待裁定的说法")
+        self.assertEqual(json.loads(self.ok("inbox", "list", "--json")), {"candidates": []}, "--json 输出不变")
+
     def test_inbox_adopt_and_dismiss(self):
         self.seed_inbox()
         out = pkg.adopt_candidate(self.ws, "cand-001", kind="pitfall")

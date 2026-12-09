@@ -544,6 +544,13 @@ def _run_pkg(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
     return 0
 
 
+INBOX_EMPTY_HINTS = {
+    "pending": "候选池没有待裁定的条目",
+    "adopted": "候选池没有已入库的条目",
+    "dismissed": "候选池没有已不采纳的条目",
+}
+
+
 def _run_inbox(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
     cmd = args.inbox_cmd
     if cmd == "list":
@@ -556,7 +563,8 @@ def _run_inbox(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
             _emit({"candidates": entries}, True)
         else:
             if not entries:
-                print("候选池没有待裁定的条目")
+                # 提示跟着筛选条件走，用词与 `lwk status` 的「待裁定／已入库／已不采纳」一致。
+                print(INBOX_EMPTY_HINTS.get(args.status or "pending", INBOX_EMPTY_HINTS["pending"]))
             for e in entries:
                 note = f"（{e['note']}）" if e.get("note") else ""
                 print(f"{e['cid']}  [{e.get('status')}]  来自 {e.get('pkg')}：{e.get('text')}{note}")
