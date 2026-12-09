@@ -419,6 +419,8 @@ def _submodule_changes(ws: Path, sub: str, pointer: str) -> Optional[List[str]]:
         return None
     inner = _status_paths(status)
     inner += [p for p in diff.split("\0") if p]
+    # 未提交的已跟踪文件在 status 与 diff 两路里都有：去重并保持先后，清单与计数不把一处报成两处
+    inner = list(dict.fromkeys(inner))
     return [norm_posix(f"{sub}/{p}") for p in inner if p and not runtime_violation(p)]
 
 

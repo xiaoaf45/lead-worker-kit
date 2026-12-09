@@ -289,6 +289,10 @@ class PkgTests(unittest.TestCase):
         (self.ws / "lwk_v2" / "README.md").write_text("# changed\n", encoding="utf-8")  # 子模块里白名单外的文件
         self.assertEqual(changes()["status"], "fail")
         self.assertIn("lwk_v2/README.md", changes()["detail"])
+        # 一处未提交的已跟踪文件只算一处：status 与 diff 两路合并时去重，计数与清单不把同一项报两遍
+        detail = changes()["detail"]
+        self.assertTrue(detail.startswith("1 处改动越界"), detail)
+        self.assertEqual(detail.count("lwk_v2/README.md"), 1, detail)
         git_in(self.ws / "lwk_v2", "commit", "-q", "-am", "子模块里提交")  # 指针移动：已提交的改动同样按内部文件判定
         self.create("pkg-t2", tier="S", role="builder", goal="x", allow=["lwk_v2/lwk/**"])
         self.assertIn("lwk_v2/README.md", changes("pkg-t2")["detail"])
