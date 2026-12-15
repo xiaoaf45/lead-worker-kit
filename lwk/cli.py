@@ -99,8 +99,12 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--tier", required=True, choices=sorted(TIERS), help="体量：S 单点快修、M 模块级、L 跨模块")
     pc.add_argument("--role", required=True, help="执行角色，如 builder、challenger")
     pc.add_argument("--goal", required=True, help="目标与验收判据")
-    pc.add_argument("--allow", required=True, help="写入范围白名单，逗号分隔的 glob；子模块里的改动按子模块内部的文件路径判定（包创建之后才加进来的子模块要直接写它的路径）")
+    pc.add_argument("--allow", default="", help="写入范围白名单，逗号分隔的 glob；子模块里的改动按子模块内部的文件路径判定（包创建之后才加进来的子模块要直接写它的路径）")
     pc.add_argument("--inputs", default="", help="只读输入，逗号分隔；冻结为路径加 SHA256")
+    pc.add_argument("--light", action="store_true", help="直派，仅准备元数据和简报，由 Lead 登记宿主回报")
+    pc.add_argument("--host", default="", help="实际派单宿主")
+    pc.add_argument("--requested-model", default="", help="指定的模型身份，交件时核对")
+    pc.add_argument("--batch", default="", help="同批轻量包共用批次号，限独占忽略目录")
     pc.add_argument("--baseline", action="store_true", help="冻结开工前工作树和暂存变化")
     pc.add_argument("--output", action="append", default=[], help="必交普通文件，可重复，含忽略目录，自动启用基线")
     pc.add_argument("--require-test", action="store_true", help="必须由 Lead 在 check 时显式执行检查")
@@ -115,6 +119,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="最大允许退修轮数（0 表示不限；缺省按工作模式取默认上限）",
     )
+    pev = pgsub.add_parser("event", help="根据宿主回报登记直派进度，不直接调用模型", parents=[common])
+    pev.add_argument("pkg_id")
+    pev.add_argument("event", choices=pkg_mod.EVENTS)
+    pev.add_argument("--attempt", required=True, type=int)
+    pev.add_argument("--task-id", default="")
+    pev.add_argument("--actual-model", default="")
+    pev.add_argument("--independent", action="store_true", help="Lead 已核实独立上下文及作者分离")
     pgsub.add_parser("list", help="列出任务包", parents=[common]).add_argument("--status", choices=sorted(PKG_STATUSES))
     pshow = pgsub.add_parser("show", help="看一个包的元数据与派发卡", parents=[common])
     pshow.add_argument("pkg_id")
@@ -124,6 +135,7 @@ def build_parser() -> argparse.ArgumentParser:
     pchk = pgsub.add_parser("check", help="收件硬核查：越界、回执、记忆核销、盲审声明、候选入池", parents=[common])
     pchk.add_argument("pkg_id")
     pchk.add_argument("--receipt", default="", help="用另一份回执文件核查（缺省用包目录里的 receipt.md）")
+    pchk.add_argument("--reuse", action="append", default=[], help="Lead 明确复用本轮未变的产物，逐件指定")
     pchk.add_argument("--run", nargs=argparse.REMAINDER, help="末尾提供受信任的检查程序和参数，禁止传入秘密")
     pacc = pgsub.add_parser("accept", help="收件（只允许自检通过后的包）", parents=[common])
     pacc.add_argument("pkg_id")
@@ -459,11 +471,18 @@ def _run_pkg(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
             executor=args.executor,
             review_mode=args.review_mode or "",
             max_rejects=args.max_rejects,
+            light=args.light, host=args.host, requested_model=args.requested_model, batch=args.batch,
             baseline=args.baseline, outputs=tuple(args.output), require_test=args.require_test,
         )
         if as_json:
             _emit(meta, True)
         else:
+            if args.light:
+                print(f"直派包 {meta['id']} 已准备，尚未派出。第 1 次，回执 delivery.json")
+                print(meta["goal"], "写入范围：" + "、".join(meta["allowedWriteGlobs"]),
+                      "输入：" + "、".join(meta["inputs"]), "必交：" + "、".join(meta["outputs"]),
+                      "须核销：" + "、".join(meta["requiredMemoryIds"]), *meta["brief"], sep="\n")
+                return 0
             injected = "、".join(meta["injectedMemoryIds"]) or "（无）"
             print(f"已创建包 {meta['id']}（{PKG_STATUSES[meta['status']]}）")
             print(f"派发卡：{norm_posix(pkg_mod.pkg_dir(ws, meta['id']) / 'dispatch.md')}")
@@ -472,16 +491,22 @@ def _run_pkg(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
             print(f"下一步：把派发卡交给 worker；worker 会话设置环境变量 LWK_ACTIVE_PKG={meta['id']}")
         return 0
 
+    if cmd == "event":
+        meta = pkg_mod.host_event(ws, args.pkg_id, args.event, args.attempt, task_id=args.task_id,
+                                  model=args.actual_model, independent=args.independent)
+        _emit({k: meta[k] for k in ("id", "attempt", "executionStatus", "hostTaskId", "actualModel")}, as_json)
+        return 0
+
     if cmd == "list":
         pkgs = pkg_mod.list_pkgs(ws)
         if args.status:
-            pkgs = [m for m in pkgs if m.get("status") == args.status]
+            pkgs = [m for m in pkgs if pkg_mod.visible_status(m) == args.status]
         if as_json:
             _emit({"pkgs": pkgs}, True)
         else:
             print(f"共 {len(pkgs)} 个包")
             for m in pkgs:
-                print(f"{m['id']}  {PKG_STATUSES.get(m.get('status'), m.get('status'))}  {m.get('tier')}  {m.get('role')}  {m.get('goal')}")
+                print(f"{m['id']}  {PKG_STATUSES.get(pkg_mod.visible_status(m), m.get('status'))}  {m.get('tier')}  {m.get('role')}  {m.get('goal')}")
         return 0
 
     if cmd == "show":
@@ -492,7 +517,8 @@ def _run_pkg(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
             print(json.dumps(meta, ensure_ascii=False, indent=2))
             print()
             dispatch = pkg_mod.pkg_dir(ws, args.pkg_id) / "dispatch.md"
-            print(dispatch.read_text(encoding="utf-8"))
+            if not meta.get("light"):
+                print(dispatch.read_text(encoding="utf-8"))
         return 0
 
     if cmd == "activate":
@@ -501,7 +527,7 @@ def _run_pkg(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
         return 0
 
     if cmd == "check":
-        rep = pkg_mod.check_pkg(ws, args.pkg_id, receipt_override=args.receipt, run=args.run)
+        rep = pkg_mod.check_pkg(ws, args.pkg_id, receipt_override=args.receipt, run=args.run, reuse=args.reuse)
         if as_json:
             _emit(rep, True)
         else:
@@ -682,6 +708,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"工作模式：{rep['workflowMode']}")
                 print(f"派单包：共 {rep['pkgs']['total']}" + (f"（{parts}）" if parts else ""))
                 print(f"活跃包：{rep['activePkg'] or '（无）'}")
+                for item in rep["pendingPackages"]:
+                    phase = item["executionStatus"] or "常规包"
+                    note = "（先核实，禁止重复派发）" if phase == "requested" else ""
+                    print(f"未收件 {item['id']} · {PKG_STATUSES[item['status']]} · {phase}{note}")
                 print(f"候选池：待裁定 {rep['inbox']['pending']}，已入库 {rep['inbox']['adopted']}，已不采纳 {rep['inbox']['dismissed']}（共 {rep['inbox']['total']}）")
                 c = rep["memory"]["counts"]
                 print(f"记忆：生效 {c['active']}（常驻协议 {c['protocol']}、坑卡 {c['pitfall']}、决策 {c['decision']}）" + ("；有该整理的项，运行 lwk memory review" if rep["memory"]["todo"] else ""))

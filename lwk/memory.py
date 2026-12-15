@@ -605,6 +605,18 @@ def recall(
 # ───────────────────────── 命中记录与整理 ─────────────────────────
 
 
+def dispatch_memory(cards):
+    """常驻协议不截断，经验卡保留标题及首句索引。"""
+    for card in cards:
+        yield f"### {card['id']} {card['title']}"
+        body = card["body"]
+        if card["kind"] == "protocol":
+            yield body
+        else:
+            summary = next((s.strip() for s in body.splitlines() if s.strip() and not s.startswith("#")), "")
+            yield summary[:70] + ("…" if len(summary) > 70 else "")
+
+
 def usage_path(ws: Path) -> Path:
     return memory_dir(ws) / USAGE_FILE
 

@@ -1,6 +1,6 @@
 """派单与验收引擎：一个任务包一个目录（.lwk/records/<包编号>/），拒绝单文件状态。
 
-包目录三件套：meta.json（元数据与审计）、dispatch.md（派发卡）、receipt.md（回执模板与实填）。
+常规包包含 meta.json、dispatch.md、receipt.md。直派包只建 meta.json，交件用 delivery.json。
 候选池 .lwk/inbox.jsonl 只追加与改裁定状态，每条带指纹防重复入池；当前激活包记在
 .lwk/cache/active_pkg（被忽略，不入库）。状态机：dispatched → checked → accepted，
 退修回 dispatched，另有 superseded／abandoned。越界路径与 glob 的判定原语在 lwk/hooks.py，这里只调用。
@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import json
 import re
 import subprocess
@@ -23,19 +24,25 @@ from .adapters import detect_harnesses, get_adapter, list_adapters
 from .files import write_text
 from .hooks import (
     RECEIPT_NAME,
+    parse_delivery,
     PLACEHOLDER_MARKS,
     active_pkg_id,
     glob_match,
     normalize_target,
     read_pkg_meta,
 )
-from .memory import PITFALL_CAP, add_card, load_cards, recall
+from .memory import PITFALL_CAP, add_card, dispatch_memory, load_cards, recall
 from .render import workspace_context
 from .policy import runtime_violation, workflow_mode
 from .install import load_config
 
 PKG_STATUSES = {
     "dispatched": "已派发",
+    "prepared": "已准备",
+    "requested": "请求待确认",
+    "failed": "宿主失败",
+    "cancelled": "宿主取消",
+    "delivered": "已交件",
     "checked": "自检通过",
     "accepted": "已收件",
     "rejected": "已退修",
@@ -89,6 +96,12 @@ def _single_writer(fn):
                 raise PkgError("工作区包记录正在更新，稍后重试") from exc
             return fn(ws, *args, **kwargs)
     return guarded
+
+
+def _lead_only():
+    # 角色守界依据会话认领，不声称能鉴别操作系统用户或阻挡绕开宿主的写入。
+    if os.environ.get("LWK_ACTIVE_PKG", "").strip():
+        raise PkgError("已认领任务的 Worker 不能代替 Lead 登记派发、确认复用或收件")
 
 
 def _workspace_cfg(ws: Path) -> Dict[str, Any]:
@@ -228,23 +241,14 @@ def render_dispatch(ws: Path, meta: Dict[str, Any], cards: List[Any], ctx: Dict[
             "仅 P0 触发退修；超过最大退修轮数自动挂起（escalated）待有权人拍板"
         )
     lines += [
-        f"- **注入的记忆**：{'、'.join(meta.get('injectedMemoryIds') or []) or '（无）'}——逐条落实到文件位置、校验或写明不适用，不做“已阅读”",
-        f"- **回执要求**：填 `{RECORDS_DIR}/{meta['id']}/{RECEIPT_NAME}` 的六个小节；收工前运行 `{ctx['cli']} pkg check {meta['id']}`",
+        f"- **须核销**：{'、'.join(meta['requiredMemoryIds']) or '无'}。逐条给出落点或不适用原因。其余经验按需查阅。",
+        f"- **回执**：填 {RECEIPT_NAME} 或简式 JSON，按派单要求交 Lead 核验。",
         "",
-        "## 注入的记忆全文",
+        "## 注入的记忆全文（仅常驻协议）与经验索引",
+        "",
+        *dispatch_memory(cards),
         "",
     ]
-    # 按 injectedMemoryIds 的顺序输出（召回把常驻协议排在最前，注入顺序就是阅读顺序），
-    # 不按卡片编号的字母序；不在注入名单里的卡（不应出现）附在最后，不静默丢
-    by_id = {c.id: c for c in cards}
-    injected = meta.get("injectedMemoryIds") or []
-    for card_id in injected:
-        c = by_id.get(card_id)
-        if c is not None:
-            lines += [f"### {c.id} {c.title}", "", c.body, ""]
-    for c in cards:
-        if c.id not in injected:
-            lines += [f"### {c.id} {c.title}", "", c.body, ""]
     lines += ["## 当前宿主的派单提示", "", _host_guide(ws, ctx, recorded)]
     return "\n".join(lines) + "\n"
 
@@ -277,6 +281,7 @@ def create_pkg(
     baseline: bool = False,
     outputs: Tuple[str, ...] = (),
     require_test: bool = False,
+    light: bool = False, host: str = "", requested_model: str = "", batch: str = "",
 ) -> Dict[str, Any]:
     from .render import workspace_context
 
@@ -291,7 +296,11 @@ def create_pkg(
     if not goal.strip():
         raise PkgError("目标不能为空")
     globs = [g.strip() for g in allow if g.strip()]
-    if not globs:
+    if light and not host.strip():
+        raise PkgError("直派包须指定 --host")
+    if light and role.strip() != "challenger" and not outputs:
+        raise PkgError("直派包至少指定一个 --output")
+    if not globs and not (light and role.strip() == "challenger"):
         raise PkgError("写入范围不能为空：至少给一个 allowedWriteGlobs")
     if review_mode and review_mode not in REVIEW_MODES:
         raise PkgError(f"评审方式 {review_mode!r} 不合规，可用：{'、'.join(REVIEW_MODES)}")
@@ -316,7 +325,6 @@ def create_pkg(
     else:
         max_rounds = _default_max_rejects(cfg)
     ctx = workspace_context(cfg)
-    cards, _ = load_cards(ws, strict=False)
     recalled = recall(ws, stage=stage, query=query, role=role or None, record=False)
     injected = [r["id"] for r in recalled]
 
@@ -330,6 +338,7 @@ def create_pkg(
         "inputs": frozen,
         "allowedWriteGlobs": globs,
         "injectedMemoryIds": injected,
+        "requiredMemoryIds": [r["id"] for r in recalled if r["kind"] == "protocol"],
         "executor": executor.strip(),
         "reviewMode": review_mode,
         "rejectCount": 0,
@@ -338,15 +347,80 @@ def create_pkg(
         "updated": "",
         "history": [],
     }
-    meta["outputs"] = list(scope.manifest(ws, outputs, globs, initial=True))
+    initial = scope.manifest(ws, outputs, globs, initial=True)
+    meta["outputs"] = list(initial)
+    if outputs:
+        meta["outputStart"] = initial
     if set(map(Path, meta["outputs"])) & set(map(Path, frozen)):
         raise PkgError("只读输入不能同时指定为产物")
     meta["requireTest"] = require_test
-    if baseline or outputs:
+    if batch:
+        if not light or not PKG_ID_RE.fullmatch(batch):
+            raise PkgError("批次只用于轻量包，编号规则与包相同")
+        if len(globs) != 1 or not globs[0].endswith("/**") or any(c in globs[0][:-3] for c in "*?"):
+            raise PkgError("同批并行只允许一个独占目录，如 tmp/one/**")
+        root = scope.checked_path(ws, globs[0][:-3])
+        rel = root.relative_to(ws.resolve()).as_posix()
+        if not scope.git(ws, "check-ignore", "--", rel + "/"):
+            raise PkgError("并行目录必须被 Git 忽略")
+        for other in list_pkgs(ws):
+            if other.get("batch") == batch:
+                peer = scope.checked_path(ws, other["batchDir"])
+                if root == peer or root in peer.parents or peer in root.parents:
+                    raise PkgError("同批目录所有权冲突")
+        meta.update(batch=batch, batchDir=rel)
+    if baseline or outputs or light:
         meta["dirtyBaseline"] = scope.snapshot(ws, meta["baseCommit"])
+    if light:
+        meta.update(light=True, host=host.strip(), requestedModel=requested_model.strip() or "unknown",
+                    actualModel="unknown", hostTaskId="", executionStatus="prepared", attempt=1,
+                    brief=list(dispatch_memory(recalled)))
+        save_meta(ws, pkg_id, meta, "已准备，尚未向宿主派单")
+        return meta
     save_meta(ws, pkg_id, meta, f"创建并派发（tier {tier}，role {role.strip()}）")
-    write_text(dir_ / "dispatch.md", render_dispatch(ws, meta, [c for c in cards if c.id in injected], ctx, cfg.get("harnesses") or []))
+    write_text(dir_ / "dispatch.md", render_dispatch(ws, meta, recalled, ctx, cfg.get("harnesses") or []))
     write_text(dir_ / RECEIPT_NAME, render_receipt(pkg_id))
+    return meta
+
+
+EVENTS = ("requested", "dispatched", "delivered", "failed", "cancelled")
+
+
+@_single_writer
+def host_event(ws, pkg_id, event, attempt, *, task_id="", model="", independent=False):
+    """由 Lead 根据实际宿主通知登记。旧尝试、乱序、身份漂移均拒绝。"""
+    _lead_only()
+    meta = load_meta(ws, pkg_id)
+    if not meta.get("light") or meta["attempt"] != attempt:
+        raise PkgError("非直派包或过期尝试")
+    phase = meta["executionStatus"]
+    task_id = task_id.strip()
+    if event == "requested" and (model or task_id):
+        raise PkgError("请求未确认，不可填写宿主回报")
+    if event in ("dispatched", "delivered") and not task_id:
+        raise PkgError("必须提供宿主任务 ID")
+    if meta["hostTaskId"] and task_id != meta["hostTaskId"]:
+        raise PkgError("宿主任务 ID 不符")
+    if independent and (event != "delivered" or meta["role"] != "challenger"):
+        raise PkgError("仅复核交件可登记独立性")
+    actual = model.strip() or meta["actualModel"]
+    if meta["actualModel"] not in ("unknown", actual):
+        raise PkgError("实际模型身份变化，请保留冲突并核实")
+    effective = (task_id, actual, independent)
+    if phase == event and effective == (meta["hostTaskId"], meta["actualModel"], meta.get("independent", False)):
+        return meta
+    require_status(meta, ("dispatched",), "event")
+    transitions = {"prepared": ("requested",), "requested": ("dispatched", "failed", "cancelled"),
+                   "dispatched": ("delivered", "failed", "cancelled")}
+    if event not in transitions.get(phase, ()):
+        raise PkgError(f"拒绝乱序通知 {phase} → {event}")
+    if event == "dispatched" and any(
+        m.get("host") == meta["host"] and task_id in [m.get("hostTaskId"), *m.get("priorTaskIds", [])]
+        for m in list_pkgs(ws) if m.get("light")
+    ):
+        raise PkgError("此宿主任务已绑定其他包")
+    meta.update(executionStatus=event, hostTaskId=task_id, actualModel=actual, independent=independent)
+    save_meta(ws, pkg_id, meta, f"宿主第 {attempt} 次 {event} {task_id} {actual}")
     return meta
 
 
@@ -376,6 +450,12 @@ def activate(ws: Path, pkg_id: Optional[str], clear: bool = False) -> str:
 def _check_changes(ws: Path, meta: Dict[str, Any], evidence=None) -> Tuple[str, str]:
     try:
         changes = scope.delta(ws, meta)
+        if meta.get("batch"):
+            # 仅 Lead 登记的同批轻量包两种收件文件。绝不豁免其他业务目录。
+            for peer in list_pkgs(ws):
+                if peer.get("light") and peer.get("batch") == meta["batch"]:
+                    for f in ("meta.json", "delivery.json"):
+                        changes.pop(f"{RECORDS_DIR}/{peer['id']}/{f}", None)
     except (OSError, ValueError, RuntimeError) as exc:
         return "fail", f"无法核对改动：{exc}"
     if evidence is not None:
@@ -391,12 +471,22 @@ def _check_changes(ws: Path, meta: Dict[str, Any], evidence=None) -> Tuple[str, 
     return "ok", "范围核对通过" + ("（无脏文件基线）" if "dirtyBaseline" not in meta else "")
 
 
+def _default_receipt(ws, meta):
+    return pkg_dir(ws, meta["id"]) / ("delivery.json" if meta.get("light") else RECEIPT_NAME)
+
+
 def _check_receipt(ws: Path, meta: Dict[str, Any], receipt_override: str) -> Tuple[str, str, str]:
-    path = Path(receipt_override) if receipt_override else receipt_path(ws, meta["id"])
+    path = Path(receipt_override) if receipt_override else _default_receipt(ws, meta)
     try:
         text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError):
         return "fail", f"回执不存在：{norm_posix(path)}", ""
+    if meta.get("light") or text.lstrip().startswith("{"):
+        try:
+            parse_delivery(text, meta)
+        except ValueError as exc:
+            return "fail", str(exc), ""
+        return "ok", "简式交件结构完整", text
     missing = [s for s in RECEIPT_SECTIONS if s not in text]
     if missing:
         return "fail", "回执缺少必填小节：" + "、".join(s[3:].split("（")[0] for s in missing), text
@@ -412,10 +502,14 @@ EVIDENCE_RE = re.compile(r"\b(?=[\w.-]*[A-Za-z])[\w.-]+\.[A-Za-z0-9]{1,8}\b")
 
 
 def _check_memory_lines(meta: Dict[str, Any], receipt_text: str) -> Tuple[str, str]:
-    ids = meta.get("injectedMemoryIds") or []
+    ids = meta.get("requiredMemoryIds", meta.get("injectedMemoryIds")) or []
     if not ids:
         return "ok", "本包没有注入记忆"
-    lines = receipt_text.splitlines()
+    if receipt_text.lstrip().startswith("{"):
+        proof = json.loads(receipt_text).get("memory", {})
+        lines = [f"{k} {proof.get(k, '')}" for k in ids]
+    else:
+        lines = receipt_text.splitlines()
     absent: List[str] = []
     lazy: List[str] = []
     for card_id in ids:
@@ -424,7 +518,7 @@ def _check_memory_lines(meta: Dict[str, Any], receipt_text: str) -> Tuple[str, s
             absent.append(card_id)
             continue
         # 命中行连同下一行要有落实的凭据：文件路径、带后缀的文件名，或写明“不适用”的理由；只写“已阅读”不算。
-        context = "\n".join(lines[where : where + 2]).replace(card_id, "")
+        context = "\n".join(lines[where : where + (1 if receipt_text.lstrip().startswith("{") else 2)]).replace(card_id, "")
         if "/" not in context and "\\" not in context and "不适用" not in context and not EVIDENCE_RE.search(context):
             lazy.append(card_id)
     if absent:
@@ -472,6 +566,8 @@ def _fingerprint(text: str) -> str:
 
 def _extract_candidates(receipt_text: str) -> List[str]:
     """回执“新发现的坑与候选决策”小节里以 - 开头的条目。"""
+    if receipt_text.lstrip().startswith("{"):
+        return json.loads(receipt_text)["lessons"]
     lines = receipt_text.splitlines()
     start = next((i for i, line in enumerate(lines) if line.strip() == RECEIPT_SECTIONS[4]), None)
     if start is None:
@@ -514,7 +610,7 @@ def _append_candidates(ws: Path, pkg_id: str, items: List[str]) -> int:
     return n
 
 
-def _audit(ws, meta, receipt_override):
+def _audit(ws, meta, receipt_override, reuse=()):
     """只读核查。check 和 accept 使用同一份凭据，后者不再入池或重跑命令。"""
     checks, evidence = [], {}
     def add(name, status, detail):
@@ -527,11 +623,15 @@ def _audit(ws, meta, receipt_override):
         if drift:
             raise PkgError("冻结输入已变化：" + "、".join(drift))
         evidence["outputs"] = scope.manifest(ws, meta.get("outputs", []), meta["allowedWriteGlobs"])
+        unchanged = {k for k, v in evidence["outputs"].items() if meta.get("outputStart", {}).get(k) == v}
+        if unchanged != set(reuse):
+            raise PkgError("本轮未变产物须逐件确认复用（--reuse），应确认：" + "、".join(sorted(unchanged)))
+        evidence["reuse"] = sorted(unchanged)
         add("files", "ok", f"输入 {len(inputs)}，显式产物 {len(evidence['outputs'])}")
     except (OSError, ValueError, RuntimeError) as exc:
         add("files", "fail", str(exc))
 
-    path = Path(receipt_override) if receipt_override else receipt_path(ws, meta["id"])
+    path = Path(receipt_override) if receipt_override else _default_receipt(ws, meta)
     try:
         evidence["receipt"] = path.absolute().relative_to(ws.absolute()).as_posix()
         path = scope.checked_path(ws, evidence["receipt"])
@@ -546,7 +646,17 @@ def _audit(ws, meta, receipt_override):
     add("receipt", status, detail)
     add("memory", *_check_memory_lines(meta, content))
     add("review", *_check_review(meta))
-    contract = {k:v for k,v in meta.items() if k not in ("updated", "history", "status", "verified", "lastChecks")}
+    if meta.get("light"):
+        actual = meta["actualModel"]
+        if meta["executionStatus"] != "delivered" or not meta.get("hostTaskId"):
+            add("host", "fail", "宿主未确认交件")
+        elif meta["requestedModel"] not in ("unknown", actual):
+            add("host", "fail", "请求与实际模型不符或身份未核")
+        elif meta["role"] == "challenger" and (not meta.get("independent") or actual == "unknown"):
+            add("host", "fail", "复核独立性或模型未核")
+        else:
+            add("host", "ok", f"Lead 登记的宿主回报：{actual}")
+    contract = {k:v for k,v in meta.items() if k not in ("updated", "history", "status", "verified", "lastChecks", "lastFailures")}
     evidence["contract"] = scope.digest(contract)
     evidence["rules"] = {n: sha256_file(Path(__file__).with_name(n)) for n in ("pkg.py", "scope.py", "hooks.py", "policy.py")}
     return checks, evidence, content
@@ -554,25 +664,28 @@ def _audit(ws, meta, receipt_override):
 
 def _invalidate(ws, meta, why):
     meta.pop("verified", None)
+    meta["lastChecks"] = {"valid": "fail"}
     meta["status"] = "dispatched"
     save_meta(ws, meta["id"], meta, why)
 
 
 @_single_writer
-def check_pkg(ws: Path, pkg_id: str, *, receipt_override: str = "", run=()) -> Dict[str, Any]:
+def check_pkg(ws: Path, pkg_id: str, *, receipt_override: str = "", run=(), reuse=()) -> Dict[str, Any]:
     """只运行本次命令行明确传入的检查，绝不从回执读取命令。"""
+    if reuse or run:
+        _lead_only()
     meta = load_meta(ws, pkg_id)
     require_status(meta, ("dispatched", "rejected", "checked"), "pkg check")
     if meta["status"] == "checked":
         _invalidate(ws, meta, "开始复检，原通过结论失效")
-    checks, evidence, content = _audit(ws, meta, receipt_override)
+    checks, evidence, content = _audit(ws, meta, receipt_override, reuse)
     if run or meta.get("requireTest"):
         code, detail = None, "NOT_RUN：请在 check 末尾使用 --run 程序 参数…"
         if run and all(c["status"] == "ok" for c in checks):
             try:
                 result = subprocess.run(list(run), cwd=ws, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 code = result.returncode
-                checks, after, content = _audit(ws, meta, receipt_override)
+                checks, after, content = _audit(ws, meta, receipt_override, reuse)
                 if after != evidence:
                     checks.append(dict(name="stable", status="fail", detail="检查期间交付版本变化"))
                 detail = f"退出码 {code}"
@@ -591,6 +704,7 @@ def check_pkg(ws: Path, pkg_id: str, *, receipt_override: str = "", run=()) -> D
         meta["status"] = "checked"
         meta["verified"] = evidence
     meta["lastChecks"] = {c["name"]: c["status"] for c in checks}
+    meta["lastFailures"] = {c["name"]: c["detail"] for c in checks if c["status"] == "fail" and c["name"] != "test"}
     save_meta(ws, pkg_id, meta, "pkg check 通过" if ok else "pkg check 未通过，禁止收件")
     return {"pkg": pkg_id, "ok": ok, "checks": checks, "candidates": candidates}
 
@@ -611,13 +725,14 @@ def clear_active_if(ws: Path, pkg_id: str) -> bool:
 
 @_single_writer
 def accept_pkg(ws: Path, pkg_id: str) -> Dict[str, Any]:
+    _lead_only()
     meta = load_meta(ws, pkg_id)
     require_status(meta, ("checked",), "accept")
     prior = meta.get("verified", {})
     if not prior or not prior.get("receipt") or (meta.get("requireTest") and prior.get("test", {}).get("exitCode") != 0):
         _invalidate(ws, meta, "历史通过记录没有版本凭据")
         raise PkgError("缺少版本凭据，请重新 check")
-    checks, current, _ = _audit(ws, meta, str(ws / prior["receipt"]))
+    checks, current, _ = _audit(ws, meta, str(ws / prior["receipt"]), prior.get("reuse", ()))
     failed = [c["detail"] for c in checks if c["status"] != "ok"]
     if failed or current != {k: v for k, v in prior.items() if k != "test"}:
         _invalidate(ws, meta, "收件复核失效")
@@ -672,6 +787,13 @@ def reject_pkg(ws: Path, pkg_id: str, reason: str, *, severity: str = "P0", forc
             "reason": reason.strip(),
         }
     meta["status"] = "dispatched"
+    if meta.get("outputs"):
+        meta["outputStart"] = scope.manifest(ws, meta["outputs"], meta["allowedWriteGlobs"], initial=True)
+    if meta.get("light"):
+        if meta["hostTaskId"]:
+            meta.setdefault("priorTaskIds", []).append(meta["hostTaskId"])
+        meta.update(attempt=meta["attempt"] + 1, executionStatus="prepared", hostTaskId="",
+                    actualModel="unknown", independent=False)
     tag = f"reject[{severity}]（第 {reject_count} 轮" + ("，force" if force else "") + "）"
     save_meta(ws, pkg_id, meta, f"{tag}：{reason.strip()}")
     return {
@@ -783,11 +905,17 @@ def inbox_entries(ws: Path) -> List[Dict[str, Any]]:
 # ───────────────────────── 看板 ─────────────────────────
 
 
+def visible_status(meta):
+    if meta.get("light") and meta.get("status") == "dispatched":
+        return meta.get("executionStatus")
+    return meta.get("status")
+
+
 def status_summary(ws: Path) -> Dict[str, Any]:
     from .memory import review as memory_review
 
     pkgs = list_pkgs(ws)
-    counts = {s: sum(1 for p in pkgs if p.get("status") == s) for s in PKG_STATUSES}
+    counts = {s: sum(1 for p in pkgs if visible_status(p) == s) for s in PKG_STATUSES}
     entries = inbox_entries(ws)
     mem_rep = memory_review(ws)
     return {
@@ -795,6 +923,10 @@ def status_summary(ws: Path) -> Dict[str, Any]:
         "workflowMode": workflow_mode(_workspace_cfg(ws)),
         "pkgs": {"total": len(pkgs), "counts": counts},
         "activePkg": active_pkg_id(ws),
+        "pendingPackages": [
+            dict({k: p.get(k) for k in ("id", "executionStatus", "attempt", "hostTaskId", "lastChecks")}, status=visible_status(p))
+            for p in pkgs if p.get("status") in ("dispatched", "checked", "rejected", "escalated")
+        ],
         "inbox": {
             "total": len(entries),
             "pending": sum(1 for e in entries if e.get("status") == "pending"),

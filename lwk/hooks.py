@@ -188,6 +188,8 @@ def _pre_write(ws: Path, ev: CanonicalHookEvent) -> CanonicalHookDecision:
         rel = normalize_target(ws, raw)
         if rel is None:
             denied.append(f"{raw}（不在工作区内）")
+        elif rel.startswith(".lwk/records/") and (not rel.startswith(own) or rel == own + "meta.json"):
+            denied.append(rel)
         elif not rel.startswith(own) and not any(glob_match(rel, g) for g in globs):
             denied.append(rel)
     if denied:
@@ -219,18 +221,53 @@ def _pre_commit(ws: Path, ev: CanonicalHookEvent) -> CanonicalHookDecision:
     return CanonicalHookDecision(allow=True)
 
 
+def parse_delivery(text, meta):
+    """简式回执只描述交件。命令与验收结果由 Lead 单独核验。"""
+    data = json.loads(text)
+    if not isinstance(data, dict) or data.get("task") != meta["id"] or data.get("result") != "delivered":
+        raise ValueError("简式回执任务或交付状态不符")
+    if meta.get("light") and (data.get("attempt") != meta["attempt"] or type(data.get("attempt")) is not int):
+        raise ValueError("简式回执缺少当前尝试编号")
+    for key in ("artifacts", "exceptions", "decisions_needed", "lessons"):
+        items = data.get(key)
+        if not isinstance(items, list) or not all(isinstance(v, str) and v.strip() for v in items):
+            raise ValueError(f"简式回执缺少有效列表 {key}")
+    if sorted(data["artifacts"]) != sorted(meta.get("outputs", [])):
+        raise ValueError("交付清单与必交文件不一致")
+    if meta.get("role") == "challenger" and (data.get("verdict") not in ("pass", "revise", "blocked")
+                                             or not isinstance(data.get("findings"), str) or not data["findings"].strip()):
+        raise ValueError("复核回执须给出 verdict 和 findings；收件不代表放行")
+    proof = data.get("memory", {})
+    if not isinstance(proof, dict) or any(not isinstance(proof.get(k), str) or not proof[k].strip()
+                                         for k in meta.get("requiredMemoryIds", [])):
+        raise ValueError("简式回执缺少常驻协议落实依据")
+    return data
+
+
 def _pre_stop(ws: Path, ev: CanonicalHookEvent) -> CanonicalHookDecision:
     """收工前核查回执。只有以环境变量声明了执行者身份的会话才拦：Lead 靠事件触发停止，不受文件级激活影响。"""
-    if ev.raw_meta.get("stop_hook_active"):
-        return CanonicalHookDecision(allow=True, metadata={"note": STOP_HINT})
     pkg = os.environ.get("LWK_ACTIVE_PKG", "").strip()
     if not pkg:
         return CanonicalHookDecision(allow=True, metadata={"note": "本会话没有以 LWK_ACTIVE_PKG 认领派发包：放行"})
-    receipt = ws / ".lwk" / "records" / pkg / RECEIPT_NAME
+    meta = read_pkg_meta(ws, pkg)
+    if meta is None:
+        return CanonicalHookDecision(allow=False, reason="任务身份未核")
+    # 旧包保留停止续跑保护；显式交付契约不能在第二次停止时跳过。
+    if ev.raw_meta.get("stop_hook_active") and not meta.get("outputs") and not meta.get("light"):
+        return CanonicalHookDecision(allow=True, metadata={"note": STOP_HINT})
+    receipt = ws / ".lwk" / "records" / pkg / ("delivery.json" if meta.get("light") else RECEIPT_NAME)
     try:
         text = receipt.read_text(encoding="utf-8-sig")
-    except OSError:
-        return CanonicalHookDecision(allow=False, reason=f"活跃派发包 {pkg} 的回执还没落盘（.lwk/records/{pkg}/{RECEIPT_NAME}）：写完再收工")
+    except (OSError, UnicodeError):
+        return CanonicalHookDecision(allow=False, reason=f"活跃派发包 {pkg} 的回执还没落盘或不可读（{receipt.name}）：写完再收工")
+    try:
+        from .scope import manifest
+        manifest(ws, meta.get("outputs", []), meta.get("allowedWriteGlobs", []))
+        if meta.get("light") or text.lstrip().startswith("{"):
+            parse_delivery(text, meta)
+            return CanonicalHookDecision(allow=True)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return CanonicalHookDecision(allow=False, reason=str(exc))
     marks = [m for m in PLACEHOLDER_MARKS if m in text]
     if marks:
         return CanonicalHookDecision(allow=False, reason=f"活跃派发包 {pkg} 的回执还是占位模板（{'、'.join(marks)}）：如实填完再收工")

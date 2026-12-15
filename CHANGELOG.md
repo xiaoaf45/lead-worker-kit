@@ -6,6 +6,10 @@
 
 ### 新增
 
+- 同步 Lead 八步组织规程和插件角色。复用原主任务档案记录授权、分波和停止点。子模块暂存指针单独核对，旧产物原样保留须显式逐件确认，停止钩子复核必交文件。
+
+- 直派包通过 `pkg create --light` 和 `pkg event` 关联宿主通知，按尝试编号拒绝迟到交件。同批任务可在独占的忽略目录交付。常驻协议完整核销，经验只列索引，普通包与直派包共用简式交件核验，停止钩子按包型识别回执。
+
 - 包验收支持 `--baseline`、可重复的 `--output` 和 `--require-test`。输入、产物、回执、检查规则及改动范围在收件前复核，复检失败撤销旧通过。只在 Lead 明确传入 `pkg check … --run` 时运行检查。旧包无基线时仍按原范围判定，缺版本凭据的旧 checked 包须复检。
 
 - 工作模式开关：`lwk/policy.py` 新增 `WORKFLOW_MODES = ("prototype", "production")` 与 `DEFAULT_WORKFLOW_MODE = "production"`，`workflow_mode(cfg)` 读取配置并安全回退；`lwk init --workflow-mode` 初始化时直接定模式，新增顶层 `lwk mode [prototype|production]` 查看或切换（切换后提示 `sync`）；`doctor` 的 config 检查与 `lwk status` 都显示当前模式；`session-start` 在 `prototype` 模式下向会话注入「原型探索免建包、常驻协议与外部只读红线仍生效」的提示，`production` 与旧配置不追加。
