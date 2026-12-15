@@ -101,6 +101,9 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--goal", required=True, help="目标与验收判据")
     pc.add_argument("--allow", required=True, help="写入范围白名单，逗号分隔的 glob；子模块里的改动按子模块内部的文件路径判定（包创建之后才加进来的子模块要直接写它的路径）")
     pc.add_argument("--inputs", default="", help="只读输入，逗号分隔；冻结为路径加 SHA256")
+    pc.add_argument("--baseline", action="store_true", help="冻结开工前工作树和暂存变化")
+    pc.add_argument("--output", action="append", default=[], help="必交普通文件，可重复，含忽略目录，自动启用基线")
+    pc.add_argument("--require-test", action="store_true", help="必须由 Lead 在 check 时显式执行检查")
     pc.add_argument("--stage", default="", help="按阶段召回记忆")
     pc.add_argument("--query", nargs="*", default=[], help="按关键词召回记忆")
     pc.add_argument("--executor", default="", help="声明的实际执行者（复核包创建时必填）")
@@ -121,6 +124,7 @@ def build_parser() -> argparse.ArgumentParser:
     pchk = pgsub.add_parser("check", help="收件硬核查：越界、回执、记忆核销、盲审声明、候选入池", parents=[common])
     pchk.add_argument("pkg_id")
     pchk.add_argument("--receipt", default="", help="用另一份回执文件核查（缺省用包目录里的 receipt.md）")
+    pchk.add_argument("--run", nargs=argparse.REMAINDER, help="末尾提供受信任的检查程序和参数，禁止传入秘密")
     pacc = pgsub.add_parser("accept", help="收件（只允许自检通过后的包）", parents=[common])
     pacc.add_argument("pkg_id")
     prj = pgsub.add_parser("reject", help="退修：仅 P0 缺陷允许，写明退修点，状态回 dispatched", parents=[common])
@@ -455,6 +459,7 @@ def _run_pkg(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
             executor=args.executor,
             review_mode=args.review_mode or "",
             max_rejects=args.max_rejects,
+            baseline=args.baseline, outputs=tuple(args.output), require_test=args.require_test,
         )
         if as_json:
             _emit(meta, True)
@@ -496,7 +501,7 @@ def _run_pkg(args: argparse.Namespace, ws: Path, as_json: bool) -> int:
         return 0
 
     if cmd == "check":
-        rep = pkg_mod.check_pkg(ws, args.pkg_id, receipt_override=args.receipt)
+        rep = pkg_mod.check_pkg(ws, args.pkg_id, receipt_override=args.receipt, run=args.run)
         if as_json:
             _emit(rep, True)
         else:

@@ -12,10 +12,13 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
+from functools import wraps
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import norm_posix, now_iso, sha256_file
+from . import scope
 from .adapters import detect_harnesses, get_adapter, list_adapters
 from .files import write_text
 from .hooks import (
@@ -67,6 +70,27 @@ class PkgError(ValueError):
     """包不存在、状态不允许或内容不合规。"""
 
 
+def _single_writer(fn):
+    """同一工作区包状态和候选池由单个 Lead 顺序更新。进程退出自动释放锁。"""
+    @wraps(fn)
+    def guarded(ws, *args, **kwargs):
+        lock = scope.checked_path(ws, ".lwk/cache/package.lock")
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        with lock.open("a+b") as handle:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise PkgError("工作区包记录正在更新，稍后重试") from exc
+            return fn(ws, *args, **kwargs)
+    return guarded
+
+
 def _workspace_cfg(ws: Path) -> Dict[str, Any]:
     """读工作区配置；读不出时按空配置处理（工作模式回退 production、退修上限取默认）。"""
     try:
@@ -104,8 +128,11 @@ def receipt_path(ws: Path, pkg_id: str) -> Path:
 
 
 def load_meta(ws: Path, pkg_id: str) -> Dict[str, Any]:
+    if not PKG_ID_RE.fullmatch(pkg_id):
+        raise PkgError("包编号不合规")
+    scope.checked_path(ws, f"{RECORDS_DIR}/{pkg_id}/meta.json")
     meta = read_pkg_meta(ws, pkg_id)
-    if meta is None:
+    if meta is None or meta.get("id") != pkg_id:
         raise PkgError(f"派发包 {pkg_id} 不存在或 meta.json 读不出（{norm_posix(meta_path(ws, pkg_id))}）")
     return meta
 
@@ -159,7 +186,8 @@ def freeze_inputs(ws: Path, inputs: Tuple[str, ...]) -> Dict[str, str]:
         rel = normalize_target(ws, raw)
         if rel is None:
             raise PkgError(f"输入 {raw} 不在工作区内：派单输入只限本工作区")
-        path = ws / rel
+        original = ws.absolute() / raw.replace("\\", "/")
+        path = scope.checked_path(ws, original.relative_to(ws.absolute()).as_posix())
         if not path.is_file():
             raise PkgError(f"输入 {rel} 不存在")
         frozen[rel] = sha256_file(path)
@@ -190,6 +218,7 @@ def render_dispatch(ws: Path, meta: Dict[str, Any], cards: List[Any], ctx: Dict[
         f"- **目标与验收判据**：{meta.get('goal', '')}",
         f"- **输入（冻结）**：{inputs}",
         f"- **写入范围**：{globs}；范围外一律不动，回执与包目录内的文件除外",
+        f"- **必交文件**：{'、'.join(meta.get('outputs', [])) or '见验收判据'}",
         f"- **执行入口**：{meta.get('role')} 角色；规程见 `.agents/skills/lwk-dispatch`",
         "- **边界与禁止项**：不越界；不可逆动作先请示；不替有权人拍板；发现要改范围外文件才能完成时停下，在回执写明并申请",
     ]
@@ -230,6 +259,7 @@ def render_receipt(pkg_id: str) -> str:
     )
 
 
+@_single_writer
 def create_pkg(
     ws: Path,
     *,
@@ -244,6 +274,9 @@ def create_pkg(
     executor: str = "",
     review_mode: str = "",
     max_rejects: Optional[int] = None,
+    baseline: bool = False,
+    outputs: Tuple[str, ...] = (),
+    require_test: bool = False,
 ) -> Dict[str, Any]:
     from .render import workspace_context
 
@@ -268,7 +301,7 @@ def create_pkg(
             "复核包（challenger）创建时就要声明盲审：--executor 写实际执行者，"
             f"--review-mode 写 {' 或 '.join(REVIEW_MODES)}"
         )
-    dir_ = pkg_dir(ws, pkg_id)
+    dir_ = scope.checked_path(ws, f"{RECORDS_DIR}/{pkg_id}")
     frozen = freeze_inputs(ws, inputs)  # 输入的越界与缺失先于“包已存在”报出，哪一个问题都值得先看见
     if dir_.exists():
         raise PkgError(f"包 {pkg_id} 已存在（{norm_posix(dir_)}）：换一个编号，或用 lwk pkg show 查看")
@@ -305,6 +338,12 @@ def create_pkg(
         "updated": "",
         "history": [],
     }
+    meta["outputs"] = list(scope.manifest(ws, outputs, globs, initial=True))
+    if set(map(Path, meta["outputs"])) & set(map(Path, frozen)):
+        raise PkgError("只读输入不能同时指定为产物")
+    meta["requireTest"] = require_test
+    if baseline or outputs:
+        meta["dirtyBaseline"] = scope.snapshot(ws, meta["baseCommit"])
     save_meta(ws, pkg_id, meta, f"创建并派发（tier {tier}，role {role.strip()}）")
     write_text(dir_ / "dispatch.md", render_dispatch(ws, meta, [c for c in cards if c.id in injected], ctx, cfg.get("harnesses") or []))
     write_text(dir_ / RECEIPT_NAME, render_receipt(pkg_id))
@@ -334,135 +373,29 @@ def activate(ws: Path, pkg_id: Optional[str], clear: bool = False) -> str:
 # ───────────────────────── 核查 ─────────────────────────
 
 
-def _git(ws: Path, *args: str) -> Tuple[int, str]:
-    """在仓库里跑 git，返回（退出码, 输出）。git 跑不起来按失败处理。"""
+def _check_changes(ws: Path, meta: Dict[str, Any], evidence=None) -> Tuple[str, str]:
     try:
-        res = subprocess.run(
-            ["git", "-C", str(ws), *args], capture_output=True, text=True, encoding="utf-8", errors="replace"
-        )
-    except OSError:
-        return 1, ""
-    return res.returncode, res.stdout
-
-
-def _status_paths(porcelain_z: str) -> List[str]:
-    """`git status --porcelain -z` 输出里的路径。改名（R／C）条目的新路径与原路径都算：
-    只看新路径会漏掉“把白名单外的文件改名挪进白名单”的逃逸。"""
-    out: List[str] = []
-    tokens = porcelain_z.split("\0")
-    i = 0
-    while i < len(tokens):
-        token = tokens[i]
-        if token:
-            out.append(norm_posix(token[3:]))
-            if token[0] in "RC" and i + 1 < len(tokens):  # 改名条目后面跟原路径
-                out.append(norm_posix(tokens[i + 1]))
-                i += 1
-        i += 1
-    return out
-
-
-def _collect_changes(ws: Path, base: str) -> Tuple[List[str], str]:
-    """包基准以来全部改动：工作树状态（含未跟踪）∪ 与基准提交的 diff（含已提交的改动）。POSIX 相对路径。
-
-    返回（路径, 读不到时的原因）。新增、修改、删除、改名都算。与基准的 diff 关掉改名检测：开着时
-    已提交的改名只列新路径，把白名单外的文件改名挪进白名单再提交就查不出来。子模块在状态里只是
-    一行指针（路径即子模块目录），由 _check_changes 另行展开。
-
-    git 跑不起来、这里不是仓库、基准提交解析不了时原因不为空：读不到改动不能当成“没有越界”。
-    --ignore-submodules=none：不让 submodule.<名>.ignore、diff.ignoreSubmodules 这些配置把子模块藏起来。
-    """
-    out: List[str] = []
-    code, status = _git(ws, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none", "-z")
-    if code != 0:
-        return [], "读不到工作区的 git 状态（这里不是 git 仓库？）"
-    out += _status_paths(status)
-    if base:
-        code, diff = _git(ws, "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", base)
-        if code != 0:
-            return [], f"基准提交 {base[:8]} 解析不了"
-        out += [norm_posix(p) for p in diff.split("\0") if p]
-    seen: List[str] = []
-    for p in out:
-        if p and p not in seen:
-            seen.append(p)
-    return seen, ""
-
-
-def _gitlinks_at(ws: Path, base: str) -> Dict[str, str]:
-    """基准提交（没有就取 HEAD）里登记的子模块：{路径: 指针提交}。"""
-    code, out = _git(ws, "ls-tree", "-r", "-z", base or "HEAD")
-    links: Dict[str, str] = {}
-    for entry in out.split("\0") if code == 0 else ():
-        head, _, path = entry.partition("\t")
-        fields = head.split()
-        if len(fields) == 3 and fields[0] == "160000" and path:
-            links[path] = fields[2]
-    return links
-
-
-def _submodule_changes(ws: Path, sub: str, pointer: str) -> Optional[List[str]]:
-    """子模块里自基准指针以来的改动（含工作树的未提交与未跟踪），换成工作区相对路径；运行态不算。
-
-    子模块目录不可用、基准指针对不上时返回 None：调用方保留子模块条目本身，宁可误报不可漏报。
-    """
-    root = ws / sub
-    if not (root / ".git").exists():
-        return None
-    code, diff = (
-        _git(root, "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", pointer) if pointer else (0, "")
-    )
-    if code != 0:
-        return None
-    code, status = _git(root, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none", "-z")
-    if code != 0:
-        return None
-    inner = _status_paths(status)
-    inner += [p for p in diff.split("\0") if p]
-    # 未提交的已跟踪文件在 status 与 diff 两路里都有：去重并保持先后，清单与计数不把一处报成两处
-    inner = list(dict.fromkeys(inner))
-    return [norm_posix(f"{sub}/{p}") for p in inner if p and not runtime_violation(p)]
-
-
-def _check_changes(ws: Path, meta: Dict[str, Any]) -> Tuple[str, str]:
-    pkg_prefix = f"{RECORDS_DIR}/{meta['id']}/"  # 只豁免当前包自己的目录；别的包不豁免
-    globs = [str(g) for g in meta.get("allowedWriteGlobs") or []]
-    base = str(meta.get("baseCommit") or "")
-    links: Optional[Dict[str, str]] = None  # 遇到子模块条目才去查
-
-    def allowed(path: str) -> bool:
-        return any(glob_match(path, g) for g in globs)
-
-    paths, error = _collect_changes(ws, base)
-    if error:
-        return "fail", f"无法核对改动：{error}。确认这里是 git 工作区、基准提交还在，再运行 lwk pkg check"
-    bad: List[str] = []
-    for raw in paths:
-        if raw == INBOX_EXEMPT or raw.startswith(pkg_prefix) or runtime_violation(raw):
-            continue  # 候选池、包自身目录与运行态不在越界判定之内
-        if allowed(raw):
-            continue
-        if links is None:
-            links = _gitlinks_at(ws, base)
-        if raw in links:
-            # 子模块条目（指针移动，或里面有未提交的改动）按子模块内部的文件判定：
-            # 白名单写 lwk_v2/** 管的是里面的文件，不是这一行指针。
-            inner = _submodule_changes(ws, raw, links[raw])
-            if inner is not None:
-                bad += [p for p in inner if not allowed(p)]
-                continue
-        bad.append(raw)
+        changes = scope.delta(ws, meta)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return "fail", f"无法核对改动：{exc}"
+    if evidence is not None:
+        evidence["changes"] = scope.digest(changes)
+    bad = []
+    for path, info in changes.items():
+        if info and info[0] == "submodule" and any(k.startswith(path + "/") for k in changes):
+            continue  # 子模块有实际变化时逐个核对内部路径
+        if not any(glob_match(path, g) for g in meta.get("allowedWriteGlobs", [])):
+            bad.append(path + ("（开工前已脏、本期再改）" if path in meta.get("dirtyBaseline", {}) else ""))
     if bad:
-        shown = "、".join(bad[:6]) + ("…" if len(bad) > 6 else "")
-        return "fail", f"{len(bad)} 处改动越界（包 {meta['id']}）：{shown}。授权白名单：{'、'.join(globs)}"
-    return "ok", "实际改动全部落在授权白名单内" + (f"（基准 {base[:8]}）" if base else "")
+        return "fail", f"{len(bad)} 处改动越界（包 {meta['id']}）：{'、'.join(bad[:6])}"
+    return "ok", "范围核对通过" + ("（无脏文件基线）" if "dirtyBaseline" not in meta else "")
 
 
 def _check_receipt(ws: Path, meta: Dict[str, Any], receipt_override: str) -> Tuple[str, str, str]:
     path = Path(receipt_override) if receipt_override else receipt_path(ws, meta["id"])
     try:
         text = path.read_text(encoding="utf-8-sig")
-    except OSError:
+    except (OSError, UnicodeError):
         return "fail", f"回执不存在：{norm_posix(path)}", ""
     missing = [s for s in RECEIPT_SECTIONS if s not in text]
     if missing:
@@ -581,32 +514,84 @@ def _append_candidates(ws: Path, pkg_id: str, items: List[str]) -> int:
     return n
 
 
-def check_pkg(ws: Path, pkg_id: str, *, receipt_override: str = "") -> Dict[str, Any]:
-    """收件硬核查：越界、回执、记忆核销、盲审声明、候选入池。全过后包状态转 checked。"""
+def _audit(ws, meta, receipt_override):
+    """只读核查。check 和 accept 使用同一份凭据，后者不再入池或重跑命令。"""
+    checks, evidence = [], {}
+    def add(name, status, detail):
+        checks.append(dict(name=name, status=status, detail=detail))
+
+    add("changes", *_check_changes(ws, meta, evidence))
+    try:
+        inputs = scope.manifest(ws, meta.get("inputs", {}))
+        drift = [p for p, h in inputs.items() if h != meta["inputs"][p]]
+        if drift:
+            raise PkgError("冻结输入已变化：" + "、".join(drift))
+        evidence["outputs"] = scope.manifest(ws, meta.get("outputs", []), meta["allowedWriteGlobs"])
+        add("files", "ok", f"输入 {len(inputs)}，显式产物 {len(evidence['outputs'])}")
+    except (OSError, ValueError, RuntimeError) as exc:
+        add("files", "fail", str(exc))
+
+    path = Path(receipt_override) if receipt_override else receipt_path(ws, meta["id"])
+    try:
+        evidence["receipt"] = path.absolute().relative_to(ws.absolute()).as_posix()
+        path = scope.checked_path(ws, evidence["receipt"])
+        if not path.is_file():
+            raise PkgError("必须是普通文件")
+        evidence["receiptSha256"] = sha256_file(path)
+        status, detail, content = _check_receipt(ws, meta, receipt_override)
+        if sha256_file(path) != evidence["receiptSha256"]:
+            raise PkgError("回执读取期间发生变化")
+    except (OSError, ValueError, RuntimeError) as exc:
+        status, detail, content = "fail", f"回执不存在或不可核验：{exc}", ""
+    add("receipt", status, detail)
+    add("memory", *_check_memory_lines(meta, content))
+    add("review", *_check_review(meta))
+    contract = {k:v for k,v in meta.items() if k not in ("updated", "history", "status", "verified", "lastChecks")}
+    evidence["contract"] = scope.digest(contract)
+    evidence["rules"] = {n: sha256_file(Path(__file__).with_name(n)) for n in ("pkg.py", "scope.py", "hooks.py", "policy.py")}
+    return checks, evidence, content
+
+
+def _invalidate(ws, meta, why):
+    meta.pop("verified", None)
+    meta["status"] = "dispatched"
+    save_meta(ws, meta["id"], meta, why)
+
+
+@_single_writer
+def check_pkg(ws: Path, pkg_id: str, *, receipt_override: str = "", run=()) -> Dict[str, Any]:
+    """只运行本次命令行明确传入的检查，绝不从回执读取命令。"""
     meta = load_meta(ws, pkg_id)
     require_status(meta, ("dispatched", "rejected", "checked"), "pkg check")
-    checks: List[Dict[str, str]] = []
-
-    status, detail = _check_changes(ws, meta)
-    checks.append({"name": "changes", "status": status, "detail": detail})
-
-    status, detail, receipt_text = _check_receipt(ws, meta, receipt_override)
-    checks.append({"name": "receipt", "status": status, "detail": detail})
-
-    status, detail = _check_memory_lines(meta, receipt_text)
-    checks.append({"name": "memory", "status": status, "detail": detail})
-
-    status, detail = _check_review(meta)
-    checks.append({"name": "review", "status": status, "detail": detail})
-
+    if meta["status"] == "checked":
+        _invalidate(ws, meta, "开始复检，原通过结论失效")
+    checks, evidence, content = _audit(ws, meta, receipt_override)
+    if run or meta.get("requireTest"):
+        code, detail = None, "NOT_RUN：请在 check 末尾使用 --run 程序 参数…"
+        if run and all(c["status"] == "ok" for c in checks):
+            try:
+                result = subprocess.run(list(run), cwd=ws, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                code = result.returncode
+                checks, after, content = _audit(ws, meta, receipt_override)
+                if after != evidence:
+                    checks.append(dict(name="stable", status="fail", detail="检查期间交付版本变化"))
+                detail = f"退出码 {code}"
+                if code:
+                    detail += " " + result.stdout.decode("utf-8", "replace")[-500:]
+                evidence["test"] = dict(argv=list(run), exitCode=code,
+                                        outputSha256=hashlib.sha256(result.stdout).hexdigest())
+            except OSError as exc:
+                detail = str(exc)
+        checks.append(dict(name="test", status="ok" if code == 0 else "fail", detail=detail))
     ok = all(c["status"] == "ok" for c in checks)
     candidates = 0
     if ok:
-        candidates = _append_candidates(ws, pkg_id, _extract_candidates(receipt_text))
-        checks.append({"name": "candidates", "status": "ok", "detail": f"候选入池 {candidates} 条（.lwk/inbox.jsonl）"})
-        if meta.get("status") != "accepted":
-            meta["status"] = "checked"
-            save_meta(ws, pkg_id, meta, "pkg check 通过：转 checked" + (f"，候选入池 {candidates} 条" if candidates else ""))
+        candidates = _append_candidates(ws, pkg_id, _extract_candidates(content))
+        checks.append(dict(name="candidates", status="ok", detail=f"候选入池 {candidates} 条（.lwk/inbox.jsonl）"))
+        meta["status"] = "checked"
+        meta["verified"] = evidence
+    meta["lastChecks"] = {c["name"]: c["status"] for c in checks}
+    save_meta(ws, pkg_id, meta, "pkg check 通过" if ok else "pkg check 未通过，禁止收件")
     return {"pkg": pkg_id, "ok": ok, "checks": checks, "candidates": candidates}
 
 
@@ -624,15 +609,26 @@ def clear_active_if(ws: Path, pkg_id: str) -> bool:
     return False
 
 
+@_single_writer
 def accept_pkg(ws: Path, pkg_id: str) -> Dict[str, Any]:
     meta = load_meta(ws, pkg_id)
     require_status(meta, ("checked",), "accept")
+    prior = meta.get("verified", {})
+    if not prior or not prior.get("receipt") or (meta.get("requireTest") and prior.get("test", {}).get("exitCode") != 0):
+        _invalidate(ws, meta, "历史通过记录没有版本凭据")
+        raise PkgError("缺少版本凭据，请重新 check")
+    checks, current, _ = _audit(ws, meta, str(ws / prior["receipt"]))
+    failed = [c["detail"] for c in checks if c["status"] != "ok"]
+    if failed or current != {k: v for k, v in prior.items() if k != "test"}:
+        _invalidate(ws, meta, "收件复核失效")
+        raise PkgError("收件凭据变化，请重新 check：" + "、".join(failed or ["产物、回执或授权版本不一致"]))
     meta["status"] = "accepted"
     save_meta(ws, pkg_id, meta, "accept：收件")
     cleared = clear_active_if(ws, pkg_id)
     return {"id": pkg_id, "status": "accepted", "activeCleared": cleared}
 
 
+@_single_writer
 def reject_pkg(ws: Path, pkg_id: str, reason: str, *, severity: str = "P0", force: bool = False) -> Dict[str, Any]:
     """退修：仅 P0 缺陷允许触发；超过最大退修轮数时熔断挂起（escalated）。"""
     meta = load_meta(ws, pkg_id)
@@ -653,6 +649,7 @@ def reject_pkg(ws: Path, pkg_id: str, reason: str, *, severity: str = "P0", forc
     if not reason.strip():
         raise PkgError("退修要写明退修点：--reason")
     reject_count = int(meta.get("rejectCount") or 0) + 1
+    meta.pop("verified", None)
     meta["rejectCount"] = reject_count
     cfg = _workspace_cfg(ws)
     max_rounds = _max_rounds_from_meta(meta, cfg)
@@ -688,6 +685,7 @@ def reject_pkg(ws: Path, pkg_id: str, reason: str, *, severity: str = "P0", forc
     }
 
 
+@_single_writer
 def abandon_pkg(ws: Path, pkg_id: str, reason: str) -> Dict[str, Any]:
     meta = load_meta(ws, pkg_id)
     require_status(meta, ("dispatched", "rejected", "checked", "escalated", "superseded"), "abandon")
@@ -699,6 +697,7 @@ def abandon_pkg(ws: Path, pkg_id: str, reason: str) -> Dict[str, Any]:
     return {"id": pkg_id, "status": "abandoned"}
 
 
+@_single_writer
 def supersede_pkg(ws: Path, old_id: str, new_id: str) -> Dict[str, Any]:
     new_meta = load_meta(ws, new_id)
     meta = load_meta(ws, old_id)
@@ -712,6 +711,7 @@ def supersede_pkg(ws: Path, old_id: str, new_id: str) -> Dict[str, Any]:
 # ───────────────────────── 候选池裁定 ─────────────────────────
 
 
+@_single_writer
 def adopt_candidate(ws: Path, cid: str, *, kind: str = "pitfall", force: bool = False) -> Dict[str, Any]:
     entry = next((e for e in inbox_entries(ws) if e.get("cid") == cid), None)
     if entry is None:
@@ -742,6 +742,7 @@ def adopt_candidate(ws: Path, cid: str, *, kind: str = "pitfall", force: bool = 
     return {"cid": cid, "card": card.id, "title": card.title, "pitfallWarning": warning}
 
 
+@_single_writer
 def dismiss_candidate(ws: Path, cid: str, reason: str) -> Dict[str, Any]:
     if not reason.strip():
         raise PkgError("不采纳要写明理由：--reason")

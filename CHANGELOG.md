@@ -6,6 +6,8 @@
 
 ### 新增
 
+- 包验收支持 `--baseline`、可重复的 `--output` 和 `--require-test`。输入、产物、回执、检查规则及改动范围在收件前复核，复检失败撤销旧通过。只在 Lead 明确传入 `pkg check … --run` 时运行检查。旧包无基线时仍按原范围判定，缺版本凭据的旧 checked 包须复检。
+
 - 工作模式开关：`lwk/policy.py` 新增 `WORKFLOW_MODES = ("prototype", "production")` 与 `DEFAULT_WORKFLOW_MODE = "production"`，`workflow_mode(cfg)` 读取配置并安全回退；`lwk init --workflow-mode` 初始化时直接定模式，新增顶层 `lwk mode [prototype|production]` 查看或切换（切换后提示 `sync`）；`doctor` 的 config 检查与 `lwk status` 都显示当前模式；`session-start` 在 `prototype` 模式下向会话注入「原型探索免建包、常驻协议与外部只读红线仍生效」的提示，`production` 与旧配置不追加。
 - 盲审缺陷分级：`lwk/pkg.py` 新增 `DEFECT_SEVERITIES = ("P0", "P1", "P2")`；`lwk pkg reject --severity` 仅允许 P0（主流程阻断／数据损坏／红线违规）触发退修，P1／P2 拦下并提示记录到回执与待办后放行，确需强制退修用 `--force`；复核包派发卡增加「复核分级与熔断」要点。
 - 退修次数熔断：包元数据新增 `rejectCount` 与 `maxRejectRounds`，`PKG_STATUSES` 新增 `escalated`（已挂起待裁定）；默认上限 prototype 1 轮、production 2 轮，`lwk pkg create --max-rejects` 可改（0 表示不限，配置 `maxRejectRounds` 亦可）；超过上限自动转 `escalated` 并清除活跃锁，`check`／`accept` 不允许直接通过，`abandon`／`supersede` 或 `reject --force` 可收尾。
