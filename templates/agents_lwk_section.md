@@ -12,6 +12,6 @@
 - **技能**：只在 `.agents/skills` 维护；`.claude/skills` 是指向它的链接，只服务 Claude Code。
 - **入库口径**：记忆（`.lwk/memory`）、候选池（`.lwk/inbox.jsonl`）、派单记录（`.lwk/records`）与配置入库；沙箱、视图、缓存、锁不入库。
 - **记忆**：一卡一文件，放 `.lwk/memory/`，分常驻协议、坑卡、决策三类。开始一轮工作时先 `${cli} memory recall --stage <阶段> [--query 词…]`；做出决定或踩坑，当场 `${cli} memory add`；收件带回的候选当场裁定，不积压。阶段停靠时 `${cli} memory review`，按清单整理；问题修进工具后，对应的卡退役并写明由谁接管。
-- **派单与执行**：Lead 派单、worker 执行与交件、记忆随派单带出去随交件带回来，规程见 `.agents/skills/lwk-dispatch`。派单 `lwk pkg create`（自动冻结输入与注入记忆），收件 `lwk pkg check` 通过后 `accept`，候选当场 `lwk inbox` 裁定，进度看 `lwk status`；worker 会话以 `LWK_ACTIVE_PKG=<编号>` 认领包，启用了 hook 的宿主据此拦越界写入与未完成的回执。
+- **派单与执行**：Lead 派单、worker 执行与交件、记忆随派单带出去随交件带回来，规程见 `.agents/skills/lwk-dispatch`。派单 `lwk pkg create`（冻结输入，必交文件用 `--output`。直派用 `--light --host <宿主>`，由 Lead 按真实通知登记 `lwk pkg event`），收件 `lwk pkg check` 通过后 `accept`，候选当场 `lwk inbox` 裁定，进度看 `lwk status`；worker 会话以 `LWK_ACTIVE_PKG=<编号>` 认领包，启用的 hook 只覆盖宿主送达的事件。收件不授予业务批准。
 - **工作模式与退修**：`${cli} mode` 查看或切换工作模式——`prototype` 原型探索（单会话快速迭代、按需建包）／`production` 严审交付（缺省）。盲审缺陷按 P0（阻断）／P1（建议）／P2（边缘）分级，仅 P0 允许触发退修；退修超过上限（production 2 轮、prototype 1 轮）自动挂起 `escalated`，交有权人拍板。
 - **提交前**：运行 `${cli} doctor`，有失败项先处理再提交。

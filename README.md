@@ -107,7 +107,7 @@ Windows 上注意三点：命令名是 `python -X utf8`，没有 `python3`；进
 | `memory` | 项目记忆：`add`、`list`、`show`、`edit`、`retire`、`recall`、`review`，见「记忆」 |
 | `adapter` | 宿主适配器：`list`、`show <名>`、`enable <名>`、`disable <名>`。启用／停用后运行 `sync` |
 | `hook` | 宿主 hook 入口：`hook <宿主> <事件> [--dry-run] [--input-file <文件>]`。非 LWK 工作区一律静默放行 |
-| `pkg` | 派单与验收：`create`（冻结输入、注入记忆、生成派发卡与回执模板）、`activate`、`check`（越界／回执／记忆核销／盲审声明／候选入池五项核查）、`accept`、`reject`、`abandon`、`supersede`、`list`、`show` |
+| `pkg` | 派单与验收：`create`（冻结输入、注入记忆、生成派发卡与回执模板）、`event`、`activate`、`check`（越界／回执／记忆核销／盲审声明／候选入池等核查）、`accept`、`reject`、`abandon`、`supersede`、`list`、`show` |
 | `inbox` | 候选池：`list`、`adopt <编号> [--kind pitfall|decision]` 当场入库、`dismiss <编号> --reason` |
 | `status` | 看板：当前工作模式、任务包各状态计数、当前激活包、候选池待裁定数、记忆健康摘要 |
 
@@ -160,24 +160,53 @@ Hook 缺省不启用。要用时在初始化那一步加 `--enable-hooks`（已�
 
 ## 派单与验收
 
-大任务由 Lead 拆成任务包派给 worker。一个包一个目录 `.lwk/records/<包编号>/`：`meta.json`（元数据与审计）、`dispatch.md`（派发卡）、`receipt.md`（回执）。规程在 `lwk-dispatch` 技能，这里只说命令怎么串起来：
+大任务由 Lead 拆成任务包派给 worker。常规包每包一个目录 `.lwk/records/<包编号>/`：`meta.json`（元数据与审计）、`dispatch.md`（派发卡）、`receipt.md`（回执）。规程在 `lwk-dispatch` 技能，这里只说命令怎么串起来：
 
 | 步骤 | 命令 | 做什么 |
 |---|---|---|
 | 派单 | `lwk pkg create --id <编号> --tier S\|M\|L --role <角色> --goal "目标与验收判据" --allow "glob,…"` | 冻结输入文件（必须在工作区内，记路径与 SHA256）与基准提交；按阶段、关键词、角色召回记忆，写进派发卡；生成六节回执模板。可加 `--inputs`、`--stage`、`--query`、`--max-rejects N`（退修上限，0 表示不限）。复核包（challenger）必须再给 `--executor` 与 `--review-mode` |
 | 激活 | `lwk pkg activate <编号>` | 记下当前活跃的写包；worker 会话以环境变量 `LWK_ACTIVE_PKG=<编号>` 认领，启用了 hook 的宿主据此守界 |
-| 自检 | `lwk pkg check <编号> [--receipt <另一份回执>]` | 五项核查，全过才转 `checked`；任一项不过，命令以非零退出 |
+| 自检 | `lwk pkg check <编号> [--receipt <另一份回执>]` | 全部核查，全过才转 `checked`；任一项不过，命令以非零退出 |
 | 收件 | `lwk pkg accept <编号>` | 只收 `checked` 的包，防重复收件，自动清掉活跃标记。退修用 `lwk pkg reject <编号> --reason "退修点" --severity P0`，状态回到 `dispatched`；仅 P0 允许退修，P1／P2 记入回执与待办后放行（确需强制退修加 `--force`） |
 | 裁定 | `lwk inbox list`，然后 `lwk inbox adopt <候选编号> [--kind pitfall\|decision]` 或 `lwk inbox dismiss <候选编号> --reason "…"` | 回执带回的候选当场裁定：入库成记忆卡，或写明不采纳的理由 |
 | 看进度 | `lwk status [--json]` | 各状态的包、当前活跃包、待裁定候选数、记忆健康摘要 |
 
-`lwk pkg check` 的五项核查：
+### 直派、收件复验与历史兼容
 
-1. **越界**：基准提交以来的全部改动（新增、修改、删除、改名，含未跟踪与已提交的）逐个对写入白名单。豁免的只有当前包自己的目录、候选池 `.lwk/inbox.jsonl` 与运行态；要改记忆卡，白名单里显式写 `.lwk/memory/**`。改名的原路径一并算（提交之后的改名也算），堵住“把白名单外的文件改名挪进来”。子模块里的改动按子模块内部的文件路径判定：白名单写 `lwk_v2/**` 就覆盖套件子模块里的改动，报越界时报的也是子模块里的那个文件。git 配置把子模块藏起来（`submodule.<名>.ignore`、`diff.ignoreSubmodules`）也不认；读不到 git 状态（不是仓库、基准提交解析不了）判失败，不当成“没有越界”。两处边界：被 `.gitignore` 忽略的路径（缓存、临时文件）不在核对之内，写文件之前的 hook 会兜底；包创建之后才加进来的子模块不展开，白名单要直接写它的路径。
-2. **回执**：六个必填小节齐全，没有留下占位。
-3. **记忆核销**：派发时注入的每张卡，回执里都要写明落实到了哪里；只写“已阅读”不通过。
-4. **盲审声明**：复核包创建时就必须声明实际执行者与盲审方式——`cross_engine`（跨引擎异构盲审）或 `same_host_isolated`（同宿主的独立干净上下文加只读角色）；`check` 再核对一遍，防声明被手改掉。
-5. **候选入池**：回执里的候选按内容指纹去重后写进候选池。
+常规包继续提供派发卡与六节模板。轻量包只准备元数据和简报，宿主调度仍由 Lead 执行。以下是一次直派的示例，在已初始化的工作区中，假定存在只读的 spec.md 和获准执行的检查脚本。例子中的任务 ID 和型号须替换为宿主实际回报，不能照抄。
+
+```text
+lwk pkg create --id demo-01 --tier M --role builder --goal "交付说明并通过检查" --inputs spec.md --allow "tmp/demo/**" --output tmp/demo/body.md --light --host example --require-test
+lwk pkg event demo-01 requested --attempt 1
+lwk pkg event demo-01 dispatched --attempt 1 --task-id job-01
+lwk pkg event demo-01 delivered --attempt 1 --task-id job-01 --actual-model example-model
+lwk pkg check demo-01 --run python check_doc.py tmp/demo/body.md
+lwk pkg accept demo-01
+```
+
+在 requested 与 dispatched 之间实际调用宿主，等宿主完成通知再登记 delivered。请求未确认时先核实是否已启动。失败与取消登记 failed 或 cancelled，已获得任务 ID 时带原 ID。拒绝旧尝试、乱序和身份不符的回报。同一交件重复通知不会重复收件。退修重新派发时，按新 attempt 登记新任务，保留上轮记录。使用 `pkg show` 核对状态、版本与检查记录。未知模型记 unknown，指定模型需核对匹配。独立评审另需 `--executor`、`--review-mode` 及交件时 Lead 核实后的 `--independent`。这些记录来自宿主报告及 Lead 确认，无法证明外部身份真实性或系统级隔离。
+
+直派回执位于 `.lwk/records/demo-01/delivery.json`，只读评审由 Lead 根据原始结论登记，不给评审者开放写权限或设置要求其写回执的停止钩子。常规包可以在 receipt.md 中交同结构 JSON，或使用原六节。下例假定该包只有一条需要核销的常驻协议。
+
+```json
+{
+  "task": "demo-01",
+  "attempt": 1,
+  "result": "delivered",
+  "artifacts": ["tmp/demo/body.md"],
+  "exceptions": [],
+  "decisions_needed": [],
+  "lessons": [],
+  "memory": {"PRO-001": "落实于 tmp/demo/body.md 的边界说明"}
+}
+```
+
+复核回执再给出 verdict（pass、revise 或 blocked）及 findings 原结论。负面报告也能合格交件。不要据此批准被审对象。异常、待决项与经验不设字符上限。
+
+- `--baseline` 记录已有工作树和暂存变化。直派或显式指定 `--output` 自动开启。每个必交文件单列一个 --output，必须在授权范围内。目录联接、链接、文件缺失和检查后被替换均拒收。原样保留开工或本次退修开始时已存在的文件须由 Lead 逐件核实，在 check 时显式传入 `--reuse 文件`（可重复，放在 --run 前）。用 --inputs 明确保护不能修改的输入。已认领包的 Worker 会话不得使用 --reuse、--run、event 或 accept。这是会话角色约束，不能认证操作系统用户。显式产物缺失时，续跑停止也要先补齐。未登记且被 Git 忽略的文件不在检查范围。净变化无法证明具体进程身份或排除临时写入。
+- 允许并行临时交付时，使用同一唯一 `--batch` 编号和各自独占的被忽略目录，各包只授予一个目录（例如 `tmp/demo/**`）。Lead 串行创建和收件。同批包只豁免彼此的 meta.json 与 delivery.json，不豁免其他业务文件。正式源码并行修改用宿主隔离的工作树。工作区级 activate 不适合并发。
+- `--require-test` 要求在 check 末尾用 --run 给出可信检查程序及参数。只按本次调用执行，记录命令、退出码、输出摘要。禁止传入秘密、从回执拼接命令或执行未经批准的脚本。会写被审产物的程序应在交件前单独运行。未登记的业务检查仍由 Lead 按合同核对。
+- 复检失败撤销上次通过。accept 只读复核，不重新执行程序。输入、回执、产物、规则文件或范围变化需重新 check。共用检查脚本须列入冻结输入。旧包未记录基线时继续按原 Git 范围判定。历史 checked 包缺少有效凭据须复检，已收件历史不批量改写。回退前停止新派发，先在当前版本处理完在途直派包，旧版无法续办新格式。
 
 **工作模式。** `lwk mode` 查看或切换：`prototype` 原型探索，单会话快速迭代，仅在并行协作或高风险改动时按需建包；`production`（缺省）严审交付，Tier M／L 一律建包盲审。两种模式下常驻协议与外部只读红线都生效；`prototype` 的会话开始注入会提示当前处于原型模式。
 
@@ -216,7 +245,7 @@ git commit -m "chore: 套件子模块移到 <提交号>（<摘要>）"
 
 ## 记忆
 
-记忆是工作区里的卡片，`.lwk/memory/` 下一卡一文件，随工作区入库。它起作用靠六个动作，规程在 `lwk-dispatch` 技能第 4 节：对齐时召回、派单时注入、收件时裁定、决定时即写、重复就变硬检查、停靠时整理。读写、召回、查重与整理已可用；派单时注入与收件时核销由 `lwk pkg` 承担（create 自动注入，check 逐条核销）。
+记忆是工作区里的卡片，`.lwk/memory/` 下一卡一文件，随工作区入库。它起作用靠六个动作，规程在 `lwk-dispatch` 技能第 4 节：对齐时召回、派单时注入、收件时裁定、决定时即写、重复就变硬检查、停靠时整理。读写、召回、查重与整理已可用；派单时注入与收件时核销由 `lwk pkg` 承担（create 自动注入，check 核销常驻协议，旧包按原注入清单核销）。
 
 | 类型 | 编号 | 放什么 |
 |---|---|---|
@@ -343,7 +372,8 @@ lwk/
   memory.py      项目记忆：卡片读写、核对、召回与整理
   hooks.py       统一 Hook 内核：四个标准事件的门禁判断
   adapters/      宿主适配层：契约与 Antigravity／Claude Code／通用三个薄适配器
-  pkg.py         派单与验收引擎：任务包、pkg check 五项核查、候选池、看板
+  pkg.py         常规派单、轻量直派、收件与候选池
+  scope.py       工作区和暂存区基线、子模块、文件指纹
   cli.py         命令行
 templates/       工作区模板：协作规范通用段（workspace 与 minimal 两版）、LWK 托管段、CLAUDE.md、MAP.md、配置、调度技能
 memory/cards/    跨项目通用坑卡（GPIT-001 起），召回时一并参与，工作区里只读
